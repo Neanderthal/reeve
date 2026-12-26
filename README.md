@@ -15,6 +15,7 @@ A reeve is a steward who runs things on your behalf and answers for them. That i
 ## Read
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — the system design: principles, the shape of the system, the workflow, the `decide` verb, security, persistence, budgets, milestones, and open questions.
+- [`docs/flow.md`](docs/flow.md) — flow diagrams (workflow, system shape, one run and its reconciliation), rendered inline by GitHub.
 - [`docs/`](docs/) — the sub-specifications:
   - [`domain-model.md`](docs/domain-model.md) — wish, workflow, task, run, artifact, memory; lifecycles and IDs
   - [`agent-contract.md`](docs/agent-contract.md) — the agent-to-glue protocol

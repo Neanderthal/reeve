@@ -74,7 +74,7 @@ These hold across the whole system and resolve most design disputes.
 
 ## 5. The shape of the system
 
-Three layers, no app in the middle.
+Three layers, no app in the middle. Rendered flow diagrams of this shape, the workflow, and a single run are in `docs/flow.md`.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
