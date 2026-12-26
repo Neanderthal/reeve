@@ -1,6 +1,9 @@
 pub mod budget;
 pub mod decide;
 pub mod domain;
+pub mod domain_serde_tests;
+pub mod ids;
+pub mod layout;
 pub mod reconcile;
 pub mod store;
 
@@ -9,8 +12,7 @@ use thiserror::Error;
 /// Top-level error type for reeve-core.
 ///
 /// Each variant carries enough context to act on: which wish, which path,
-/// which run was involved. Fields are added as the relevant modules are
-/// implemented in later tasks.
+/// which run was involved.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("I/O error at {path}: {source}")]
@@ -34,4 +36,21 @@ pub enum CoreError {
 
     #[error("budget exceeded: {reason}")]
     BudgetExceeded { reason: String },
+
+    /// Returned by id-parsing helpers when the input does not match the
+    /// expected format (e.g. `W-NNNN`, `RUN-NNNNNN`).
+    #[error("invalid identifier {raw:?}: expected format {expected}")]
+    InvalidId { raw: String, expected: String },
+
+    #[error("YAML error: {source}")]
+    Yaml {
+        #[from]
+        source: serde_yaml::Error,
+    },
+
+    #[error("JSON error: {source}")]
+    Json {
+        #[from]
+        source: serde_json::Error,
+    },
 }
