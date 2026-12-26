@@ -1,4 +1,5 @@
 pub mod budget;
+pub mod daily_budget;
 pub mod decide;
 pub mod domain;
 pub mod domain_serde_tests;

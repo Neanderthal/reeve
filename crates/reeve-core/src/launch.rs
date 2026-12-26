@@ -64,6 +64,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     CoreError,
     budget::{TripInfo, WatchdogGuard, new_trip_info},
+    daily_budget::{
+        DailyLimitOutcome, DayClock, SystemDayClock, check_daily_ceiling, record_run_cost,
+    },
     domain::{RunId, TaskId, WishId, WorkflowId},
     layout::Root,
     reconcile::ReconcileInput,
@@ -235,7 +238,6 @@ pub struct RunRecord {
 // ── Launcher input / output ────────────────────────────────────────────────────
 
 /// Everything the launcher needs to execute one run.
-#[derive(Debug, Clone)]
 pub struct LaunchInput {
     /// CLI configuration (program, prompt, schema, budget, cwd, add-dirs).
     pub config: ClaudeCodeConfig,
@@ -258,6 +260,21 @@ pub struct LaunchInput {
     /// The git `base_ref` the worktree branched from, forwarded into the
     /// [`ReconcileInput`] the launcher returns.
     pub base_ref: String,
+
+    /// Global daily spend ceiling (USD).
+    ///
+    /// When `Some(c)`, the launcher checks today's accumulated spend before
+    /// spawning; if spend >= `c`, it returns [`LaunchOutcome::KillSwitchEngaged`]
+    /// without starting any child process.
+    ///
+    /// `None` disables the global kill-switch (default — no daily limit).
+    pub daily_ceiling_usd: Option<f64>,
+
+    /// Injectable clock for "today" date.  Pass `None` to use the system clock.
+    ///
+    /// Tests inject a [`crate::daily_budget::FixedDayClock`] to avoid waiting
+    /// for real clock ticks.
+    pub clock: Option<Box<dyn DayClock>>,
 }
 
 /// What the launcher returns after the run finishes.
@@ -268,6 +285,25 @@ pub struct LaunchOutput {
     pub run_dir: PathBuf,
     /// Exit code the child process returned.
     pub exit_code: i32,
+}
+
+/// Typed outcome of [`launch_run`].
+///
+/// Callers check this before proceeding.  `Completed` carries the [`LaunchOutput`];
+/// `KillSwitchEngaged` means no process was spawned and no event was emitted.
+pub enum LaunchOutcome {
+    /// The run was executed (successfully or with a non-zero exit).
+    Completed(LaunchOutput),
+    /// The global daily ceiling was at or above today's accumulated spend.
+    ///
+    /// **No child process was spawned.**  No `RunStarted` event was emitted.
+    /// The human must raise the ceiling to allow more runs today.
+    KillSwitchEngaged {
+        /// Today's accumulated spend (USD).
+        spent: f64,
+        /// The configured ceiling (USD).
+        ceiling: f64,
+    },
 }
 
 impl LaunchOutput {
@@ -300,6 +336,10 @@ impl LaunchOutput {
 ///
 /// # Steps (see module docs for detail)
 ///
+/// 0. **Kill-switch check** (issue #9): if a daily ceiling is configured and
+///    today's accumulated spend is at/above it, return
+///    [`LaunchOutcome::KillSwitchEngaged`] immediately.  **No process is spawned
+///    and no event is emitted.**
 /// 1. Allocate a [`RunId`] under a directory lock.
 /// 2. Create the run directory and write `prompt.md`.
 /// 3. Append `RunStarted` to the event log.
@@ -309,6 +349,8 @@ impl LaunchOutput {
 /// 7. Parse the CLI's stdout as `result.json`.
 /// 8. Write `run.yaml` atomically.
 /// 9. Append `RunSucceeded` or `RunFailed` to the event log.
+/// 10. Record the run's cost into the daily ledger (best-effort; errors are
+///     soft — they do not roll back the run).
 ///
 /// # Errors
 ///
@@ -316,9 +358,27 @@ impl LaunchOutput {
 /// is best-effort: a failure to append the final event is returned, but the
 /// run record and logs are still written.
 pub fn launch_run(
-    input: &LaunchInput,
+    input: &mut LaunchInput,
     watchdog: &mut dyn WatchdogHook,
-) -> Result<LaunchOutput, CoreError> {
+) -> Result<LaunchOutcome, CoreError> {
+    // ── 0. Global daily kill-switch check ─────────────────────────────────────
+    // Performed before allocating a RunId or emitting any event so that a
+    // refused launch leaves no trace (no RunStarted, no run directory).
+    let ledger_path = input.root.daily_spend_yaml();
+    let system_clock = SystemDayClock;
+    // Use the injected clock if present, otherwise fall back to the system clock.
+    let clock_ref: &dyn DayClock = match &input.clock {
+        Some(c) => c.as_ref(),
+        None => &system_clock,
+    };
+
+    match check_daily_ceiling(&ledger_path, clock_ref, input.daily_ceiling_usd)? {
+        DailyLimitOutcome::KillSwitchEngaged { spent, ceiling } => {
+            return Ok(LaunchOutcome::KillSwitchEngaged { spent, ceiling });
+        }
+        DailyLimitOutcome::Allowed => {}
+    }
+
     // ── 1. Allocate RunId ─────────────────────────────────────────────────────
     let run_id = allocate_run_id(&input.root)?;
     let run_dir = input.root.run_dir(&run_id);
@@ -465,11 +525,29 @@ pub fn launch_run(
     };
     append_event(&input.event_log, &final_event)?;
 
-    Ok(LaunchOutput {
+    // ── 10. Record cost into the daily ledger (best-effort) ───────────────────
+    // Errors here are soft: we do not roll back a completed run just because
+    // the ledger write failed.  The run is done; fail toward the human means
+    // surfacing the error but not undoing the completed work.
+    // Cost metadata is not available from the stub launcher (the real usage
+    // comes from the streaming reader in issue #8); record zero tokens and
+    // zero cost so the ledger entry exists and future runs can compare.
+    // When the usage reader (issue #8) is wired in, it will pass real values
+    // here via the LaunchInput.
+    let _ = record_run_cost(
+        &ledger_path,
+        clock_ref,
+        0.0, // cost_usd: filled in by the usage reader once available
+        0,   // input_tokens
+        0,   // output_tokens
+        0,   // reasoning_tokens
+    );
+
+    Ok(LaunchOutcome::Completed(LaunchOutput {
         run_id,
         run_dir,
         exit_code,
-    })
+    }))
 }
 
 // ── RunId allocation ──────────────────────────────────────────────────────────
@@ -679,7 +757,8 @@ fn is_leap(y: u64) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        domain::{RunOutcome, WishId, WorkflowId},
+        daily_budget::{FixedDayClock, record_run_cost},
+        domain::{RunId, RunOutcome, WishId, WorkflowId},
         reconcile::{FallbackReason, ResultSource, reconcile_run},
         store::read_events,
     };
@@ -750,6 +829,7 @@ mod tests {
     }
 
     /// Build a minimal [`LaunchInput`] pointing at a fake binary and a temp root.
+    /// No daily ceiling; uses the system clock (safe in tests with no ceiling set).
     fn make_input(
         program: &str,
         prompt: &str,
@@ -773,6 +853,20 @@ mod tests {
             event_log,
             root,
             base_ref: "main".to_owned(),
+            daily_ceiling_usd: None,
+            clock: None,
+        }
+    }
+
+    /// Unwrap a [`LaunchOutcome::Completed`], panicking on `KillSwitchEngaged`.
+    fn expect_completed(outcome: LaunchOutcome) -> LaunchOutput {
+        match outcome {
+            LaunchOutcome::Completed(o) => o,
+            LaunchOutcome::KillSwitchEngaged { spent, ceiling } => {
+                panic!(
+                    "expected Completed, got KillSwitchEngaged (spent={spent}, ceiling={ceiling})"
+                );
+            }
         }
     }
 
@@ -831,9 +925,6 @@ mod tests {
         assert_eq!(add_dir_count, 2, "one --add-dir per path");
         assert!(argv.contains(&"/data/wishes".to_owned()));
         assert!(argv.contains(&"/data/memory".to_owned()));
-
-        // No shell string — the whole argv is a Vec, never a single string.
-        // (This assertion is structural: build_argv returns a Vec<String>.)
 
         // No --json-schema when schema_path is None.
         assert!(
@@ -897,7 +988,7 @@ mod tests {
         let valid_envelope = r#"{"is_error":false,"structured_output":{"status":"completed","summary":"ok","artifacts":[]}}"#;
         let fake = write_fake_claude(&bin_dir, valid_envelope, "some stderr", 0);
 
-        let input = make_input(
+        let mut input = make_input(
             fake.to_str().expect("path"),
             "implement the feature",
             wt_dir.clone(),
@@ -905,7 +996,7 @@ mod tests {
             event_log.clone(),
         );
 
-        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
+        let output = expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("launch"));
 
         // ── result.json written and readable ──────────────────────────────────
         let result_json = root.run_result_json(&output.run_id);
@@ -981,7 +1072,7 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("bin dir");
         let fake = write_fake_claude(&bin_dir, "", "agent crashed", 1);
 
-        let input = make_input(
+        let mut input = make_input(
             fake.to_str().expect("path"),
             "do something",
             wt_dir.clone(),
@@ -989,8 +1080,10 @@ mod tests {
             event_log.clone(),
         );
 
-        let output =
-            launch_run(&input, &mut NoWatchdog).expect("launch (failure is handled, not an Err)");
+        let output = expect_completed(
+            launch_run(&mut input, &mut NoWatchdog)
+                .expect("launch (failure is handled, not an Err)"),
+        );
 
         // Non-zero exit recorded.
         assert_eq!(output.exit_code, 1);
@@ -1035,7 +1128,7 @@ mod tests {
         let valid_envelope = r#"{"is_error":false,"structured_output":{"status":"completed","summary":"done","artifacts":[]}}"#;
         let fake = write_fake_claude(&bin_dir, valid_envelope, "", 0);
 
-        let input = LaunchInput {
+        let mut input = LaunchInput {
             config: ClaudeCodeConfig {
                 program: fake.to_str().expect("path").to_owned(),
                 prompt: "implement it".to_owned(),
@@ -1051,9 +1144,11 @@ mod tests {
             event_log: event_log.clone(),
             root: root.clone(),
             base_ref: "main".to_owned(),
+            daily_ceiling_usd: None,
+            clock: None,
         };
 
-        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
+        let output = expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("launch"));
 
         // Build the ReconcileInput using the helper method.
         let ri = output.reconcile_input(&wt_dir, "main", &event_log, wf1());
@@ -1093,7 +1188,7 @@ mod tests {
         // No stdout → no result.json → filesystem fallback.
         let fake = write_fake_claude(&bin_dir, "", "", 2);
 
-        let input = make_input(
+        let mut input = make_input(
             fake.to_str().expect("path"),
             "do something",
             wt_dir.clone(),
@@ -1101,7 +1196,7 @@ mod tests {
             event_log.clone(),
         );
 
-        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
+        let output = expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("launch"));
 
         let ri = output.reconcile_input(&wt_dir, "main", &event_log, wf1());
         let reconciled = reconcile_run(&ri).expect("reconcile");
@@ -1141,12 +1236,212 @@ mod tests {
 
         let mk = || make_input(prog, "p", wt_dir.clone(), root.clone(), event_log.clone());
 
-        let o1 = launch_run(&mk(), &mut NoWatchdog).expect("run 1");
-        let o2 = launch_run(&mk(), &mut NoWatchdog).expect("run 2");
-        let o3 = launch_run(&mk(), &mut NoWatchdog).expect("run 3");
+        let o1 = expect_completed(launch_run(&mut mk(), &mut NoWatchdog).expect("run 1"));
+        let o2 = expect_completed(launch_run(&mut mk(), &mut NoWatchdog).expect("run 2"));
+        let o3 = expect_completed(launch_run(&mut mk(), &mut NoWatchdog).expect("run 3"));
 
         assert_eq!(o1.run_id, RunId::from_number(1));
         assert_eq!(o2.run_id, RunId::from_number(2));
         assert_eq!(o3.run_id, RunId::from_number(3));
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Kill-switch integration tests (issue #9)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // ── 8. No ceiling configured → launches normally ───────────────────────────
+
+    #[test]
+    fn no_ceiling_launches_normally() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root_dir = tmp.path().join("reeve");
+        let root = Root::new(&root_dir);
+
+        let wt_dir = tmp.path().join("wt");
+        fs::create_dir_all(&wt_dir).expect("wt");
+        init_git_repo(&wt_dir);
+
+        let log_dir = root_dir.join("wishes/W-0001/workflows/WF-0001");
+        fs::create_dir_all(&log_dir).expect("log dir");
+        let event_log = log_dir.join("events.jsonl");
+
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let valid_envelope = r#"{"is_error":false,"structured_output":{"status":"completed","summary":"ok","artifacts":[]}}"#;
+        let fake = write_fake_claude(&bin_dir, valid_envelope, "", 0);
+
+        // daily_ceiling_usd = None → kill-switch disabled.
+        let mut input = make_input(
+            fake.to_str().expect("path"),
+            "prompt",
+            wt_dir.clone(),
+            root.clone(),
+            event_log.clone(),
+        );
+        input.daily_ceiling_usd = None;
+        input.clock = Some(Box::new(FixedDayClock::new("2026-12-26")));
+
+        let outcome = launch_run(&mut input, &mut NoWatchdog).expect("launch");
+        assert!(
+            matches!(outcome, LaunchOutcome::Completed(_)),
+            "no ceiling should produce Completed"
+        );
+    }
+
+    // ── 9. Ceiling exceeded before launch → KillSwitchEngaged, NO process spawned
+
+    /// We prove no process ran by writing a fake that creates a marker file.
+    /// If the kill-switch is correctly enforced, the marker will be absent.
+    #[test]
+    fn ceiling_exceeded_refuses_launch_no_process_spawned() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root_dir = tmp.path().join("reeve");
+        let root = Root::new(&root_dir);
+
+        let wt_dir = tmp.path().join("wt");
+        fs::create_dir_all(&wt_dir).expect("wt");
+        init_git_repo(&wt_dir);
+
+        let log_dir = root_dir.join("wishes/W-0001/workflows/WF-0001");
+        fs::create_dir_all(&log_dir).expect("log dir");
+        let event_log = log_dir.join("events.jsonl");
+
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        // The marker file: its existence proves the fake binary ran.
+        let marker = tmp.path().join("PROCESS_RAN");
+        assert!(!marker.exists(), "marker must not exist before test");
+
+        // Write a fake that touches the marker file then exits 0.
+        let fake = {
+            let script_path = bin_dir.join("fake_marker");
+            let script = format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display());
+            fs::write(&script_path, script.as_bytes()).expect("write script");
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod");
+            script_path
+        };
+
+        // Pre-load the ledger with spend that exceeds the ceiling.
+        let ledger_path = root.daily_spend_yaml();
+        fs::create_dir_all(ledger_path.parent().expect("parent")).expect("logs dir");
+        let clock = FixedDayClock::new("2026-12-26");
+        record_run_cost(&ledger_path, &clock, 5.00, 0, 0, 0).expect("pre-seed ledger");
+
+        // Launch with a ceiling below the already-recorded spend.
+        let mut input = LaunchInput {
+            config: ClaudeCodeConfig {
+                program: fake.to_str().expect("path").to_owned(),
+                prompt: "should not run".to_owned(),
+                schema_path: None,
+                max_budget_usd: 2.00,
+                worktree: wt_dir.clone(),
+                add_dirs: vec![],
+            },
+            wish_id: w1(),
+            workflow_id: wf1(),
+            task_id: None,
+            agent_profile: "developer".to_owned(),
+            event_log: event_log.clone(),
+            root: root.clone(),
+            base_ref: "main".to_owned(),
+            daily_ceiling_usd: Some(1.00), // ceiling = $1, spent = $5
+            clock: Some(Box::new(clock)),
+        };
+
+        let outcome = launch_run(&mut input, &mut NoWatchdog).expect("launch_run itself succeeds");
+
+        // Must be KillSwitchEngaged.
+        match outcome {
+            LaunchOutcome::KillSwitchEngaged { spent, ceiling } => {
+                assert!(
+                    spent >= ceiling,
+                    "spent ({spent}) must be >= ceiling ({ceiling})"
+                );
+            }
+            LaunchOutcome::Completed(_) => {
+                panic!("expected KillSwitchEngaged but got Completed");
+            }
+        }
+
+        // No process ran: the marker file must be absent.
+        assert!(
+            !marker.exists(),
+            "the marker file exists — the fake binary ran when it should not have"
+        );
+
+        // No RunStarted event was emitted.
+        let events = read_events(&event_log).expect("read events");
+        assert!(
+            events.is_empty(),
+            "no events should have been emitted for a refused launch; got: {events:?}"
+        );
+    }
+
+    // ── 10. Headroom available → launches, then cost is recorded ─────────────
+
+    #[test]
+    fn ceiling_with_headroom_launches_and_records_cost() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root_dir = tmp.path().join("reeve");
+        let root = Root::new(&root_dir);
+
+        let wt_dir = tmp.path().join("wt");
+        fs::create_dir_all(&wt_dir).expect("wt");
+        init_git_repo(&wt_dir);
+
+        let log_dir = root_dir.join("wishes/W-0001/workflows/WF-0001");
+        fs::create_dir_all(&log_dir).expect("log dir");
+        let event_log = log_dir.join("events.jsonl");
+
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        let valid_envelope = r#"{"is_error":false,"structured_output":{"status":"completed","summary":"ok","artifacts":[]}}"#;
+        let fake = write_fake_claude(&bin_dir, valid_envelope, "", 0);
+
+        // Pre-seed with spend below the ceiling.
+        let ledger_path = root.daily_spend_yaml();
+        fs::create_dir_all(ledger_path.parent().expect("parent")).expect("logs dir");
+        let clock = FixedDayClock::new("2026-12-26");
+        record_run_cost(&ledger_path, &clock, 0.50, 0, 0, 0).expect("pre-seed");
+
+        let mut input = LaunchInput {
+            config: ClaudeCodeConfig {
+                program: fake.to_str().expect("path").to_owned(),
+                prompt: "run me".to_owned(),
+                schema_path: None,
+                max_budget_usd: 2.00,
+                worktree: wt_dir.clone(),
+                add_dirs: vec![],
+            },
+            wish_id: w1(),
+            workflow_id: wf1(),
+            task_id: None,
+            agent_profile: "developer".to_owned(),
+            event_log: event_log.clone(),
+            root: root.clone(),
+            base_ref: "main".to_owned(),
+            daily_ceiling_usd: Some(2.00), // ceiling $2, spent $0.50 → headroom
+            clock: Some(Box::new(clock)),
+        };
+
+        let outcome = launch_run(&mut input, &mut NoWatchdog).expect("launch");
+        assert!(
+            matches!(outcome, LaunchOutcome::Completed(_)),
+            "expected Completed with headroom"
+        );
+
+        // The ledger must have been updated (the launcher records 0.0 for now,
+        // so the total stays at $0.50 but the entry exists for today).
+        let ledger_path2 = root.daily_spend_yaml();
+        let content = fs::read_to_string(&ledger_path2).expect("read ledger");
+        assert!(
+            content.contains("2026-12-26"),
+            "ledger must contain today's date: {content}"
+        );
     }
 }

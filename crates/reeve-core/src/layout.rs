@@ -114,6 +114,16 @@ impl Root {
         self.logs_dir().join("orchestrator.jsonl")
     }
 
+    /// Global daily spend ledger: `logs/daily-spend.yaml`.
+    ///
+    /// Holds accumulated spend totals keyed by UTC calendar date (`YYYY-MM-DD`).
+    /// Distinct from `events.jsonl` — a small standalone YAML file, written
+    /// atomically and serialized with `flock`.  The launcher checks and updates
+    /// this file; it is NOT the event log of record.
+    pub fn daily_spend_yaml(&self) -> PathBuf {
+        self.logs_dir().join("daily-spend.yaml")
+    }
+
     // ── Wish ─────────────────────────────────────────────────────────────
 
     /// Directory for a specific wish: `wishes/W-NNNN/`
@@ -515,6 +525,16 @@ mod tests {
         assert_eq!(
             root().system_yaml(),
             PathBuf::from("/data/agent-orchestrator/config/system.yaml")
+        );
+    }
+
+    // ── Daily spend ledger ────────────────────────────────────────────────
+
+    #[test]
+    fn daily_spend_yaml() {
+        assert_eq!(
+            root().daily_spend_yaml(),
+            PathBuf::from("/data/agent-orchestrator/logs/daily-spend.yaml")
         );
     }
 }

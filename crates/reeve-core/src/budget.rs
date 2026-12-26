@@ -110,7 +110,8 @@ impl Default for BudgetCap {
     }
 }
 
-/// Caps at all three scopes.  `None` at a scope means unlimited.
+/// Caps at all three scopes, plus the global daily ceiling.  `None` at a
+/// scope means unlimited at that scope.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Caps {
     /// Per-run cap (enforced live by the watchdog thread).
@@ -124,6 +125,18 @@ pub struct Caps {
     /// Per-wish cap (checked between steps via [`check_step_budget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_wish: Option<BudgetCap>,
+
+    /// Global daily spend ceiling (USD).
+    ///
+    /// When set, the launcher refuses to start any new run once today's
+    /// accumulated spend reaches this value.  `None` disables the global
+    /// kill-switch (no daily limit).
+    ///
+    /// **Default: `None` (disabled).**  Enable it in config by setting a
+    /// positive value.  Crossing it requires the human to raise the ceiling —
+    /// there is no auto-override (ARCHITECTURE.md §13, issue #9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_ceiling_usd: Option<f64>,
 }
 
 // ── Live usage sample (fed in from the streaming usage reader) ────────────────
