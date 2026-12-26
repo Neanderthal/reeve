@@ -10,6 +10,7 @@ pub mod ids;
 pub mod launch;
 pub mod layout;
 pub mod reconcile;
+pub mod short_loop;
 pub mod status;
 pub mod store;
 pub mod wish;

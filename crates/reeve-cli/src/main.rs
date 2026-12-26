@@ -4,9 +4,14 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use reeve_core::{
     CoreError,
+    confine::{ConfineProfile, NetworkPolicy},
     domain::{WishId, WishKind, WishPriority, WishStatus, WorkflowId, WorkflowStage},
     gate::{CheckKind, Gate, GateOutcome, record_user_approved, record_user_rejected, run_gate},
     layout::Root,
+    short_loop::{
+        ShortLoopHandle, ShortLoopInput, ShortLoopOutcome, ShortTemplate, VerifyConfig,
+        VerifyResult, accept_short_loop, reject_short_loop, run_short_loop,
+    },
     status::{WishSummary, overview},
     wish::{CreateWishParams, create_wish},
 };
@@ -145,11 +150,76 @@ struct ReviewArgs {
     wish: Option<String>,
 }
 
+/// Arguments for `reeve implement` — the default short loop.
+///
+/// Runs capture (on an existing wish) → implement → verify, then stops for your
+/// acceptance. A second invocation with `--accept` or `--reject` records your
+/// decision.
+///
+/// # Usage
+///
+/// ```text
+/// reeve implement --wish W-0001 --repo /path/to/repo \
+///     [--program claude] [--budget 2.00] [--base main] \
+///     [--verify "cargo test" --verify "cargo clippy"] [--confine]
+///
+/// reeve implement --wish W-0001 --workflow WF-0001 --accept
+/// reeve implement --wish W-0001 --workflow WF-0001 --reject --reason "scope wrong"
+/// ```
 #[derive(clap::Args)]
 struct ImplementArgs {
-    /// Wish identifier to implement.
+    /// Wish identifier to implement (e.g. `W-0001`).
+    #[arg(long, value_name = "WISH_ID")]
+    wish: String,
+
+    /// Target repository: a path to the git repo to branch the worktree from.
+    ///
+    /// Required to start a run; omit it only with `--accept` / `--reject`.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+
+    /// The git ref the worktree branches from.
+    #[arg(long, value_name = "REF", default_value = "main")]
+    base: String,
+
+    /// The agent program to launch (overridable for tests / other CLIs).
+    #[arg(long, value_name = "PROGRAM", default_value = "claude")]
+    program: String,
+
+    /// Per-run cost ceiling in USD, forwarded to the launcher.
+    #[arg(long, value_name = "USD", default_value = "2.00")]
+    budget: f64,
+
+    /// Global daily spend ceiling in USD (omit to disable the kill-switch).
+    #[arg(long, value_name = "USD")]
+    daily_ceiling: Option<f64>,
+
+    /// A verify command (argv as a single quoted string, split on spaces).
+    ///
+    /// Repeat for multiple checks: `--verify "cargo test" --verify "cargo clippy"`.
+    /// Empty (no `--verify`) means "no checks configured" → Uncertain, you decide.
+    #[arg(long, value_name = "CMD")]
+    verify: Vec<String>,
+
+    /// Confine the agent in a bubblewrap sandbox (optional in M2; #13 enforces).
     #[arg(long)]
-    wish: Option<String>,
+    confine: bool,
+
+    /// Workflow identifier, required with `--accept` / `--reject`.
+    #[arg(long, value_name = "WF_ID")]
+    workflow: Option<String>,
+
+    /// Record your acceptance of a waiting short-loop result and complete it.
+    #[arg(long, conflicts_with = "reject")]
+    accept: bool,
+
+    /// Record your rejection of a waiting short-loop result (needs `--reason`).
+    #[arg(long, requires = "reason")]
+    reject: bool,
+
+    /// Reason for a rejection (used with `--reject`).
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
 }
 
 /// Arguments for `reeve gate`.
@@ -463,6 +533,215 @@ fn print_gate_outcome(name: &str, outcome: &GateOutcome) {
     }
 }
 
+/// Run the `implement` verb: the default short loop, or an accept/reject.
+fn run_implement(root_path: PathBuf, args: ImplementArgs) -> Result<()> {
+    let root = Root::new(&root_path);
+    let wish_id =
+        WishId::parse(&args.wish).with_context(|| format!("invalid wish id: {}", args.wish))?;
+
+    // ── accept / reject paths ─────────────────────────────────────────────────
+    if args.accept || args.reject {
+        let workflow_raw = args
+            .workflow
+            .as_ref()
+            .context("--workflow is required with --accept / --reject")?;
+        let workflow_id = WorkflowId::parse(workflow_raw)
+            .with_context(|| format!("invalid workflow id: {workflow_raw}"))?;
+        // The short loop uses a single implementation task, T-001.
+        let handle = ShortLoopHandle {
+            wish_id: wish_id.clone(),
+            workflow_id,
+            task_id: reeve_core::domain::TaskId::from_number(1),
+        };
+
+        if args.accept {
+            accept_short_loop(&root, &handle).context("recording acceptance")?;
+            println!(
+                "accepted {}/{}",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str()
+            );
+            println!("task done, workflow completed, wish completed.");
+            return Ok(());
+        }
+
+        let reason = args
+            .reason
+            .clone()
+            .context("--reason is required with --reject")?;
+        reject_short_loop(&root, &handle, reason.clone()).context("recording rejection")?;
+        println!(
+            "rejected {}/{}",
+            handle.wish_id.as_str(),
+            handle.workflow_id.as_str()
+        );
+        println!("reason: {reason}");
+        println!("workflow left waiting for you; the wish is NOT completed.");
+        return Ok(());
+    }
+
+    // ── start a new short loop ────────────────────────────────────────────────
+    let repo = args
+        .repo
+        .clone()
+        .context("--repo <path> is required to start a run")?;
+
+    // Build the verify config: each --verify string is split into an argv list.
+    let verify = VerifyConfig::new(
+        args.verify
+            .iter()
+            .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+            .collect(),
+    );
+
+    // Confinement is OPTIONAL here (#13 makes it mandatory at the policy layer).
+    let confine = if args.confine {
+        Some(ConfineProfile::new(
+            // worktree is filled in by the launcher from the profile; the engine
+            // sets the real worktree, so a placeholder here is replaced before
+            // spawn. We pass the repo path as a reasonable default.
+            repo.clone(),
+            vec![root.wish_dir(&wish_id)],
+            NetworkPolicy::Blocked,
+            Vec::new(),
+        ))
+    } else {
+        None
+    };
+
+    let mut input = ShortLoopInput {
+        root: root.clone(),
+        template: ShortTemplate::default(),
+        wish_id,
+        repo_path: repo,
+        base_ref: args.base.clone(),
+        program: args.program.clone(),
+        max_budget_usd: args.budget,
+        daily_ceiling_usd: args.daily_ceiling,
+        verify,
+        confine,
+        clock: None,
+    };
+
+    let outcome = run_short_loop(&mut input).context("running short loop")?;
+    print_short_loop_outcome(&outcome);
+
+    // Fail toward the human: a non-waiting-for-acceptance terminal exits non-zero.
+    match outcome {
+        ShortLoopOutcome::WaitingForAcceptance { .. } => Ok(()),
+        ShortLoopOutcome::FailedTowardHuman { .. } | ShortLoopOutcome::KillSwitchEngaged { .. } => {
+            std::process::exit(GATE_NON_PASS_EXIT);
+        }
+    }
+}
+
+/// Print a short-loop outcome: the diff summary, verify results, and the
+/// waiting-for-acceptance or fail-toward-human message.
+fn print_short_loop_outcome(outcome: &ShortLoopOutcome) {
+    match outcome {
+        ShortLoopOutcome::WaitingForAcceptance {
+            handle,
+            diff,
+            verify,
+        } => {
+            println!(
+                "short loop: {}/{} (task {})",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str(),
+                handle.task_id.as_str()
+            );
+            print_diff_summary(diff);
+            print_verify_results(verify);
+            println!();
+            println!("VERIFY PASSED. Waiting for your acceptance.");
+            println!(
+                "  accept: reeve implement --wish {} --workflow {} --accept",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str()
+            );
+            println!(
+                "  reject: reeve implement --wish {} --workflow {} --reject --reason \"...\"",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str()
+            );
+        }
+        ShortLoopOutcome::FailedTowardHuman {
+            handle,
+            reason,
+            verify,
+            diff,
+        } => {
+            println!(
+                "short loop: {}/{} (task {})",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str(),
+                handle.task_id.as_str()
+            );
+            if let Some(d) = diff {
+                print_diff_summary(d);
+            }
+            print_verify_results(verify);
+            println!();
+            println!("STOPPED — fail toward the human.");
+            println!("reason: {reason}");
+            println!("the workflow is waiting for you; nothing was completed.");
+        }
+        ShortLoopOutcome::KillSwitchEngaged {
+            handle,
+            spent,
+            ceiling,
+        } => {
+            println!(
+                "short loop: {}/{}",
+                handle.wish_id.as_str(),
+                handle.workflow_id.as_str()
+            );
+            println!();
+            println!("KILL-SWITCH ENGAGED — today's spend ${spent:.2} >= ceiling ${ceiling:.2}.");
+            println!("no agent ran. Raise the daily ceiling to allow more runs today.");
+        }
+    }
+}
+
+fn print_diff_summary(diff: &reeve_core::short_loop::DiffSummary) {
+    println!();
+    println!("DIFF SUMMARY:");
+    if diff.commit_subjects.is_empty() {
+        println!("  (no commits)");
+    } else {
+        println!("  commits:");
+        for s in &diff.commit_subjects {
+            println!("    - {s}");
+        }
+    }
+    if diff.changed_files.is_empty() {
+        println!("  changed files: (none)");
+    } else {
+        println!("  changed files:");
+        for f in &diff.changed_files {
+            println!("    {f}");
+        }
+    }
+}
+
+fn print_verify_results(verify: &[VerifyResult]) {
+    println!();
+    println!("VERIFY:");
+    if verify.is_empty() {
+        println!("  (no verify gates ran)");
+        return;
+    }
+    for r in verify {
+        let label = match &r.outcome {
+            GateOutcome::Pass => "PASS".to_owned(),
+            GateOutcome::Fail { reason } => format!("FAIL — {reason}"),
+            GateOutcome::Uncertain { reason } => format!("UNCERTAIN — {reason}"),
+        };
+        println!("  {}: {label}", r.gate);
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root_path = resolve_root(cli.root).context("resolving root directory")?;
@@ -472,7 +751,7 @@ fn main() -> Result<()> {
         Command::Discover(_args) => not_yet_implemented("discover"),
         Command::Spec(_args) => not_yet_implemented("spec"),
         Command::Review(_args) => not_yet_implemented("review"),
-        Command::Implement(_args) => not_yet_implemented("implement"),
+        Command::Implement(args) => run_implement(root_path, args),
         Command::Gate(args) => run_gate_cmd(root_path, args),
         Command::Decide(_args) => not_yet_implemented("decide"),
         Command::Status(args) => run_status(root_path, args),
