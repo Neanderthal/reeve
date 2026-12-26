@@ -71,6 +71,7 @@ use crate::{
     layout::Root,
     reconcile::ReconcileInput,
     store::{Event, EventKind, append_event, write_snapshot},
+    workspace::starved_env,
 };
 
 // ── Capability declaration ────────────────────────────────────────────────────
@@ -411,9 +412,21 @@ pub fn launch_run(
         .split_first()
         .expect("build_argv always produces at least the program name");
 
+    // ── Credential starvation (ARCHITECTURE.md §11, issue #10) ───────────────
+    // The agent child process MUST NOT inherit the launcher's credentials.
+    // We clear the environment and rebuild it from an explicit allowlist,
+    // then inject git non-interactive overrides so a push fails fast rather
+    // than hanging on a credential prompt (workspace::starved_env()).
+    //
+    // This is the DEFAULT for every launch; an unstarved launch would require
+    // an explicit, loud opt-in that does not exist yet.
+    let agent_env = starved_env();
+
     let mut child = Command::new(program)
         .args(args)
         .current_dir(&input.config.worktree)
+        .env_clear()
+        .envs(&agent_env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1442,6 +1455,108 @@ mod tests {
         assert!(
             content.contains("2026-12-26"),
             "ledger must contain today's date: {content}"
+        );
+    }
+
+    // ── 11. launch_run spawns child with starved env (credential starvation) ───
+    //
+    // We write a fake binary that dumps its own environment to a file (one
+    // KEY=VALUE per line using `env`), then assert that credential variables
+    // are absent from what the child saw.
+
+    #[test]
+    fn launch_run_child_sees_starved_env() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root_dir = tmp.path().join("reeve");
+        let root = Root::new(&root_dir);
+
+        let wt_dir = tmp.path().join("wt");
+        fs::create_dir_all(&wt_dir).expect("wt");
+        init_git_repo(&wt_dir);
+
+        let log_dir = root_dir.join("wishes/W-0001/workflows/WF-0001");
+        fs::create_dir_all(&log_dir).expect("log dir");
+        let event_log = log_dir.join("events.jsonl");
+
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        // The env dump file: the child writes here, we read it back.
+        let env_dump = tmp.path().join("child_env.txt");
+
+        // Write a fake binary that dumps its environment to env_dump, writes
+        // a minimal JSON envelope to stdout, and exits 0.
+        let valid_envelope = r#"{"is_error":false,"structured_output":{"status":"completed","summary":"ok","artifacts":[]}}"#;
+        let script_path = bin_dir.join("env_dumper");
+        let script = format!(
+            "#!/bin/sh\nenv > {}\nprintf '%s' {}\nexit 0\n",
+            env_dump.display(),
+            shell_quote(valid_envelope),
+        );
+        fs::write(&script_path, script.as_bytes()).expect("write env_dumper");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+
+        // Inject a credential variable into the CURRENT process environment so
+        // we can verify the child does NOT inherit it.  Use std::env::set_var
+        // so the host process has the var; the child must not.
+        let test_token = "REEVE_TEST_SHOULD_NOT_PASS_TO_CHILD_TOKEN";
+        // SAFETY: Test-only env mutation.  Cargo runs each `#[test]` in its own
+        // thread but the process env is global.  The token name is unique and
+        // does not appear in SAFE_VARS, so it will be stripped by starved_env().
+        // We restore it immediately after the launch so other tests are not
+        // affected.  The alternative (a subprocess) would be disproportionate.
+        unsafe {
+            std::env::set_var(test_token, "supersecret");
+        }
+
+        let mut input = make_input(
+            script_path.to_str().expect("path"),
+            "dump env",
+            wt_dir.clone(),
+            root.clone(),
+            event_log.clone(),
+        );
+
+        let _ = expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("launch"));
+
+        // Clean up: remove the injected var from the host env.
+        // SAFETY: Symmetric with the set_var above; restores pre-test state.
+        unsafe {
+            std::env::remove_var(test_token);
+        }
+
+        // Read the dump the child wrote.
+        let dump = fs::read_to_string(&env_dump).expect("read env dump");
+
+        // The injected credential token must NOT appear in the child's env.
+        assert!(
+            !dump.contains(test_token),
+            "credential variable {test_token:?} leaked into child environment:\n{dump}"
+        );
+
+        // Standard credential variables must be absent.
+        for var in &[
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "SSH_AUTH_SOCK",
+            "GIT_SSH_COMMAND",
+            "GIT_SSH",
+        ] {
+            assert!(
+                !dump.lines().any(|l| l.starts_with(&format!("{var}="))),
+                "credential variable {var:?} found in child environment:\n{dump}"
+            );
+        }
+
+        // GIT_TERMINAL_PROMPT=0 must be present.
+        assert!(
+            dump.contains("GIT_TERMINAL_PROMPT=0"),
+            "GIT_TERMINAL_PROMPT=0 must be in child env:\n{dump}"
         );
     }
 }

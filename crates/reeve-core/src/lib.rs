@@ -11,6 +11,7 @@ pub mod reconcile;
 pub mod status;
 pub mod store;
 pub mod wish;
+pub mod workspace;
 
 use thiserror::Error;
 
