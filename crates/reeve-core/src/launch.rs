@@ -63,6 +63,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoreError,
+    budget::{TripInfo, WatchdogGuard, new_trip_info},
     domain::{RunId, TaskId, WishId, WorkflowId},
     layout::Root,
     reconcile::ReconcileInput,
@@ -194,48 +195,19 @@ pub fn build_argv(config: &ClaudeCodeConfig) -> Vec<String> {
     argv
 }
 
-// ── Watchdog seam (issue #8) ──────────────────────────────────────────────────
+// ── Watchdog types are defined in budget.rs; re-exported here for callers ─────
+//
+// Issue #8 moved WatchdogHook, NoWatchdog, LiveWatchdog, and the budget cap
+// types to `crate::budget`.  They are imported at the top of this file and
+// re-exported below so callers that import from `crate::launch` continue to
+// work without changes.
 
-/// Hook called while the child process is running, before `wait()`.
-///
-/// This is the seam where issue #8 will attach the budget watchdog. The
-/// watchdog reads streamed token usage from the process and sends `SIGINT`
-/// (or falls back to `SIGTERM`) when a cap is crossed
-/// (`docs/runtime-safety.md` §2, `ARCHITECTURE.md` §13).
-///
-/// The current implementation is [`NoWatchdog`], which does nothing.
-/// Issue #8 adds a `LiveWatchdog` that:
-/// 1. Reads the streamed usage events from the process's stdout (which must be
-///    `--output-format stream-json` for that path).
-/// 2. Signals the process via `kill(pid, SIGINT)` when a cap is reached.
-/// 3. Falls back to `SIGTERM` after a grace period.
-///
-/// When the watchdog sends `SIGTERM`, the process may exit without writing a
-/// result. The launcher already handles that — a missing `result.json` falls
-/// back to filesystem reconciliation (`reconcile.rs`).
-pub trait WatchdogHook {
-    /// Called with the child's process ID immediately after spawn.
-    ///
-    /// The implementation may block; it is called on the same thread as the
-    /// launcher. It must return before `wait()` is called.
-    ///
-    /// # Errors
-    ///
-    /// A watchdog error is a soft failure: the launcher logs it but continues
-    /// to wait for the child rather than killing it. Fail toward the human
-    /// (`ARCHITECTURE.md` principle 10).
-    fn on_spawn(&self, pid: u32) -> Result<(), CoreError>;
-}
-
-/// A no-op watchdog for the M1 launcher (issue #8 adds the real one).
-pub struct NoWatchdog;
-
-impl WatchdogHook for NoWatchdog {
-    fn on_spawn(&self, _pid: u32) -> Result<(), CoreError> {
-        // No-op: no watchdog in M1. Issue #8 replaces this.
-        Ok(())
-    }
-}
+pub use crate::budget::{
+    Caps, LiveWatchdog, NoWatchdog, TripRecord, UsageSample, UsageSink, WatchdogConfig,
+    WatchdogHook,
+};
+// WatchdogGuard, TripInfo, and new_trip_info are used internally by
+// launch_run; callers can import them from crate::budget directly.
 
 // ── Run record ────────────────────────────────────────────────────────────────
 
@@ -345,7 +317,7 @@ impl LaunchOutput {
 /// run record and logs are still written.
 pub fn launch_run(
     input: &LaunchInput,
-    watchdog: &dyn WatchdogHook,
+    watchdog: &mut dyn WatchdogHook,
 ) -> Result<LaunchOutput, CoreError> {
     // ── 1. Allocate RunId ─────────────────────────────────────────────────────
     let run_id = allocate_run_id(&input.root)?;
@@ -390,13 +362,16 @@ pub fn launch_run(
             source: e,
         })?;
 
-    // ── 5. Watchdog seam (no-op in M1; issue #8 replaces NoWatchdog) ─────────
+    // ── 5. Watchdog seam ─────────────────────────────────────────────────────
     let pid = child.id();
-    // Watchdog errors are soft: log the fact (via the error return) but do not
-    // abort the wait. Failing forward here would leave the child running with no
-    // one waiting for it, which is worse than a missed cap. The watchdog
-    // attaches here and the wait below is the natural join point.
-    let _watchdog_result = watchdog.on_spawn(pid);
+    // Create the shared trip-info slot before calling on_spawn so the monitor
+    // thread and the launch_run caller share the same Arc.
+    let trip_info: TripInfo = new_trip_info();
+    // Watchdog errors are soft: continue to wait() for the child rather than
+    // aborting. Failing forward here would leave the child running with no
+    // one waiting, which is worse than a missed cap. Fail toward the human
+    // (ARCHITECTURE.md principle 10).
+    let watchdog_guard: Option<WatchdogGuard> = watchdog.on_spawn(pid, &trip_info).ok();
 
     // ── 6. Wait for the child, capturing stdout and stderr ───────────────────
     // Take the piped handles before wait() consumes the child.
@@ -423,6 +398,12 @@ pub fn launch_run(
         path: PathBuf::from(program),
         source: e,
     })?;
+
+    // Signal the watchdog that the child has exited so the monitor thread
+    // stops cleanly and cannot race against PID reuse.
+    if let Some(guard) = watchdog_guard {
+        watchdog.finish(guard);
+    }
 
     let exit_code = status.code().unwrap_or(-1);
 
@@ -924,7 +905,7 @@ mod tests {
             event_log.clone(),
         );
 
-        let output = launch_run(&input, &NoWatchdog).expect("launch");
+        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
 
         // ── result.json written and readable ──────────────────────────────────
         let result_json = root.run_result_json(&output.run_id);
@@ -1009,7 +990,7 @@ mod tests {
         );
 
         let output =
-            launch_run(&input, &NoWatchdog).expect("launch (failure is handled, not an Err)");
+            launch_run(&input, &mut NoWatchdog).expect("launch (failure is handled, not an Err)");
 
         // Non-zero exit recorded.
         assert_eq!(output.exit_code, 1);
@@ -1072,7 +1053,7 @@ mod tests {
             base_ref: "main".to_owned(),
         };
 
-        let output = launch_run(&input, &NoWatchdog).expect("launch");
+        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
 
         // Build the ReconcileInput using the helper method.
         let ri = output.reconcile_input(&wt_dir, "main", &event_log, wf1());
@@ -1120,7 +1101,7 @@ mod tests {
             event_log.clone(),
         );
 
-        let output = launch_run(&input, &NoWatchdog).expect("launch");
+        let output = launch_run(&input, &mut NoWatchdog).expect("launch");
 
         let ri = output.reconcile_input(&wt_dir, "main", &event_log, wf1());
         let reconciled = reconcile_run(&ri).expect("reconcile");
@@ -1160,9 +1141,9 @@ mod tests {
 
         let mk = || make_input(prog, "p", wt_dir.clone(), root.clone(), event_log.clone());
 
-        let o1 = launch_run(&mk(), &NoWatchdog).expect("run 1");
-        let o2 = launch_run(&mk(), &NoWatchdog).expect("run 2");
-        let o3 = launch_run(&mk(), &NoWatchdog).expect("run 3");
+        let o1 = launch_run(&mk(), &mut NoWatchdog).expect("run 1");
+        let o2 = launch_run(&mk(), &mut NoWatchdog).expect("run 2");
+        let o3 = launch_run(&mk(), &mut NoWatchdog).expect("run 3");
 
         assert_eq!(o1.run_id, RunId::from_number(1));
         assert_eq!(o2.run_id, RunId::from_number(2));
