@@ -30,7 +30,8 @@
 //! - **IMPLEMENT** — allocate a worktree + branch via
 //!   [`crate::workspace::add_task_worktree`], assemble a prompt from the wish,
 //!   launch the agent with [`crate::launch::launch_run`] (program injectable;
-//!   confinement optional), then [`crate::reconcile::reconcile_run`] the result.
+//!   confinement REQUIRED by default via [`Confinement`]), then
+//!   [`crate::reconcile::reconcile_run`] the result.
 //! - **VERIFY** (deterministic) — run the per-repo configured verify commands as
 //!   gate [`crate::gate::CheckKind::Command`] checks in the worktree, plus a
 //!   [`crate::gate::CheckKind::DiffNonEmpty`] check to confirm there is work to
@@ -40,6 +41,27 @@
 //!   passed, or at [`ShortLoopOutcome::FailedTowardHuman`] when it did not. A
 //!   separate call — [`accept_short_loop`] or [`reject_short_loop`] — records the
 //!   human's decision.
+//!
+//! # Confinement is mandatory for code-modifying wishes (ARCHITECTURE.md §11,
+//! `docs/runtime-safety.md` §7, issue #13)
+//!
+//! The short loop modifies code, so the [`Confinement`] policy defaults to
+//! [`Confinement::Required`]. The engine builds the [`crate::confine::ConfineProfile`]
+//! itself from the run's facts:
+//!
+//! - Worktree: **read-write** bind.
+//! - Wishes dir + memory dir: **read-only** binds (from [`crate::layout::Root`]).
+//! - Network policy: configured via [`Confinement::Required::network`].
+//!   The default is [`crate::confine::NetworkPolicy::Blocked`] unless a proxy
+//!   is configured via [`Confinement::Required`] with an allow-list.
+//!
+//! Before launching, the engine probes bubblewrap availability. If the probe
+//! fails and the policy is [`Confinement::Required`], the engine returns
+//! [`ShortLoopOutcome::FailedTowardHuman`] with a clear reason — it **never**
+//! silently falls back to an unconfined run.
+//!
+//! The only way to run unconfined is [`Confinement::UnconfinedUnsafeOverride`],
+//! which requires an explicit acknowledgement string and logs loudly.
 //!
 //! # Fail toward the human (ARCHITECTURE.md principle 10)
 //!
@@ -54,7 +76,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoreError,
-    confine::ConfineProfile,
+    confine::{ConfineProfile, NetworkPolicy, bwrap_available},
     daily_budget::DayClock,
     domain::{
         Task, TaskAgent, TaskId, TaskLimits, TaskStatus, TaskWorkspace, Wish, WishId, WishStatus,
@@ -70,6 +92,82 @@ use crate::{
     },
     workspace::add_task_worktree,
 };
+
+// ── Confinement policy ─────────────────────────────────────────────────────────
+
+/// Confinement policy for a short-loop run.
+///
+/// The short loop modifies code, so confinement is **required by default**
+/// (ARCHITECTURE.md §11, `docs/runtime-safety.md` §7). The engine builds the
+/// [`ConfineProfile`] itself from the run's facts; the caller configures the
+/// network policy and, optionally, the bwrap program name.
+///
+/// # Default
+///
+/// [`Confinement::Required`] with [`NetworkPolicy::Blocked`] is the zero-config
+/// default: the safest posture, with no network access inside the sandbox.
+/// Pass `network: NetworkPolicy::AllowList { proxy, endpoints }` to allow
+/// egress to the model API through a filtering proxy.
+///
+/// # Escape hatch
+///
+/// [`Confinement::UnconfinedUnsafeOverride`] is the **only** path to running
+/// without bubblewrap. It requires an explicit acknowledgement string so a
+/// caller cannot accidentally opt out without reading the warning, and the
+/// engine logs the override loudly.
+///
+/// # bwrap probe injection (testing)
+///
+/// [`Confinement::Required`] carries an optional `bwrap_program` override.
+/// Production code leaves it `None` (uses the default `bwrap` on `PATH`).
+/// Tests pass `Some("definitely-not-a-real-bwrap")` to simulate an unavailable
+/// bubblewrap without disabling user namespaces on the host.
+#[derive(Debug, Clone)]
+pub enum Confinement {
+    /// Confinement is required. The engine builds the profile and probes bwrap
+    /// before launching. If bwrap is unavailable, the engine returns
+    /// [`ShortLoopOutcome::FailedTowardHuman`] — it never falls back to
+    /// running unconfined.
+    Required {
+        /// Network policy inside the sandbox.
+        ///
+        /// Default: [`NetworkPolicy::Blocked`] — no network at all (hard,
+        /// kernel-enforced). Use [`NetworkPolicy::AllowList`] to allow egress
+        /// to the model API endpoint through a filtering proxy.
+        network: NetworkPolicy,
+
+        /// Override the bwrap binary name or path.
+        ///
+        /// `None` → use the default `"bwrap"` on `PATH` (production).
+        /// `Some("definitely-not-real")` → simulate unavailable bwrap (tests).
+        bwrap_program: Option<String>,
+    },
+
+    /// Explicit opt-out from confinement. **Dev / test use only.**
+    ///
+    /// The `ack` field must carry a non-empty acknowledgement string; the
+    /// engine logs a prominent warning (to stderr) before running. This is
+    /// the ONLY path that runs without bubblewrap, by design.
+    ///
+    /// Example acknowledgement:
+    /// `"I know this run is unconfined and accept the risk (dev environment)"`
+    UnconfinedUnsafeOverride {
+        /// Non-empty acknowledgement string confirming the caller read the
+        /// warning. The engine refuses to run if this is empty.
+        ack: String,
+    },
+}
+
+impl Default for Confinement {
+    /// The default is `Required` with `NetworkPolicy::Blocked` and the system
+    /// bwrap binary — the safest zero-config posture.
+    fn default() -> Self {
+        Self::Required {
+            network: NetworkPolicy::Blocked,
+            bwrap_program: None,
+        }
+    }
+}
 
 // ── Template data representation ───────────────────────────────────────────────
 
@@ -156,9 +254,9 @@ impl VerifyConfig {
 /// Everything the short-loop engine needs for one run.
 ///
 /// The agent program is injectable (via `program`) exactly as in
-/// [`crate::launch`], so tests drive a fake binary. Confinement is **optional**
-/// here: issue #13 makes it mandatory for code-modifying wishes at the policy
-/// layer — this engine only passes the profile through.
+/// [`crate::launch`], so tests drive a fake binary. Confinement is
+/// **required by default** via the [`Confinement`] policy: code-modifying
+/// wishes must not run unconfined (ARCHITECTURE.md §11, issue #13).
 pub struct ShortLoopInput {
     /// The reeve root for all path helpers.
     pub root: Root,
@@ -179,8 +277,11 @@ pub struct ShortLoopInput {
     pub daily_ceiling_usd: Option<f64>,
     /// The deterministic verify commands (empty → Uncertain, ask the user).
     pub verify: VerifyConfig,
-    /// Optional confinement profile (confinement is OPTIONAL here; #13 enforces).
-    pub confine: Option<ConfineProfile>,
+    /// Confinement policy (default: [`Confinement::Required`] with
+    /// [`NetworkPolicy::Blocked`]). The engine builds the profile from the
+    /// run's facts; the caller configures the network policy and optionally
+    /// injects a bwrap program name for testing.
+    pub confinement: Confinement,
     /// Injectable clock for the daily-ledger "today" date (`None` → system clock).
     pub clock: Option<Box<dyn DayClock>>,
 }
@@ -332,6 +433,36 @@ pub fn run_short_loop(input: &mut ShortLoopInput) -> Result<ShortLoopOutcome, Co
                             ceiling,
                         });
                     }
+                    ImplementOutcome::ConfinementRefused { reason } => {
+                        // Confinement required but bwrap unavailable. Fail
+                        // toward the human — no run was spawned, no I/O was
+                        // done beyond scaffolding the workflow above, so we
+                        // just mark waiting and return the reason.
+                        mark_waiting(
+                            &input.root,
+                            &handle,
+                            &event_log,
+                            WorkflowStage::Implementation,
+                        )?;
+                        // Emit a synthetic GateFailed event so the event log
+                        // records the confinement refusal (state-hole
+                        // invariant: a stop must leave a trace).
+                        let _ = append_event(
+                            &event_log,
+                            &Event::new(EventKind::GateFailed {
+                                wish_id: handle.wish_id.clone(),
+                                workflow_id: handle.workflow_id.clone(),
+                                gate: "confinement-preflight".to_owned(),
+                                reason: reason.clone(),
+                            }),
+                        );
+                        return Ok(ShortLoopOutcome::FailedTowardHuman {
+                            handle,
+                            reason,
+                            verify: Vec::new(),
+                            diff: None,
+                        });
+                    }
                 }
             }
 
@@ -381,15 +512,46 @@ enum ImplementOutcome {
     Reconciled(Box<ReconciledRun>, PathBuf),
     /// The daily kill-switch engaged; no run was spawned.
     KillSwitch { spent: f64, ceiling: f64 },
+    /// Confinement is required but bubblewrap is unavailable; no run was
+    /// spawned and no I/O was performed. Fail toward the human.
+    ConfinementRefused { reason: String },
 }
 
 /// IMPLEMENT: worktree + launch + reconcile.
+///
+/// Before launching, the engine resolves the confinement policy:
+///
+/// - [`Confinement::Required`]: builds the [`ConfineProfile`] from the run's
+///   facts (worktree read-write; wishes dir + memory dir read-only), then
+///   probes bwrap. If bwrap is unavailable, returns
+///   [`ImplementOutcome::ConfinementRefused`] with a clear reason — never
+///   falls back to an unconfined run.
+/// - [`Confinement::UnconfinedUnsafeOverride`]: logs a prominent stderr
+///   warning and runs without bwrap. Only this variant skips the probe.
 fn do_implement(
     input: &mut ShortLoopInput,
     wish: &Wish,
     handle: &ShortLoopHandle,
     event_log: &Path,
 ) -> Result<ImplementOutcome, CoreError> {
+    // ── Resolve confinement BEFORE allocating the worktree so a refused
+    //    launch leaves no partial state. ────────────────────────────────────────
+    //
+    // The worktree path is not yet known at this point; we pass a placeholder
+    // to build_confinement_profile and patch the real path in after the
+    // worktree is created (the profile's inner_argv is always overwritten by
+    // the launcher anyway; only the bind paths matter here).
+    //
+    // We probe bwrap *before* doing any I/O (worktree allocation, event
+    // emission) so a refusal is clean — no RunStarted is emitted, no worktree
+    // directory is created.
+    let confinement_check = preflight_confinement(&input.confinement);
+    if let Some(refused_reason) = confinement_check {
+        return Ok(ImplementOutcome::ConfinementRefused {
+            reason: refused_reason,
+        });
+    }
+
     // ── Allocate a worktree + branch from the target repo ─────────────────────
     let worktree = add_task_worktree(
         &input.repo_path,
@@ -416,6 +578,12 @@ fn do_implement(
     // ── Assemble the prompt from the wish ─────────────────────────────────────
     let prompt = build_prompt(wish);
 
+    // ── Resolve the confinement profile for this specific worktree ────────────
+    // Now that the worktree path is known, build the full ConfineProfile.
+    // For UnconfinedUnsafeOverride we emit a loud stderr warning here.
+    let confine =
+        resolve_confine_profile(&input.confinement, &worktree, &input.root, &handle.wish_id);
+
     // ── Launch the agent ──────────────────────────────────────────────────────
     let mut launch_input = LaunchInput {
         config: ClaudeCodeConfig {
@@ -435,7 +603,7 @@ fn do_implement(
         base_ref: input.base_ref.clone(),
         daily_ceiling_usd: input.daily_ceiling_usd,
         clock: input.clock.take(),
-        confine: input.confine.clone(),
+        confine,
     };
 
     let outcome = launch_run(&mut launch_input, &mut NoWatchdog)?;
@@ -454,6 +622,88 @@ fn do_implement(
             );
             let reconciled = reconcile_run(&reconcile_input)?;
             Ok(ImplementOutcome::Reconciled(Box::new(reconciled), worktree))
+        }
+    }
+}
+
+/// Pre-flight confinement check: returns `Some(reason)` if the launch must be
+/// refused, or `None` if it may proceed.
+///
+/// For `Required`: probes bwrap with the configured (or default) program name.
+/// If the probe fails, the run is refused with a human-readable reason.
+///
+/// For `UnconfinedUnsafeOverride`: always permits the launch (the caller logs
+/// the warning separately in [`resolve_confine_profile`]).
+///
+/// This is called **before** any I/O so a refusal is clean.
+fn preflight_confinement(confinement: &Confinement) -> Option<String> {
+    match confinement {
+        Confinement::Required { bwrap_program, .. } => {
+            let prog = bwrap_program
+                .as_deref()
+                .unwrap_or(crate::confine::BWRAP_PROGRAM);
+            if !bwrap_available(prog) {
+                Some(format!(
+                    "confinement required but bubblewrap is unavailable \
+                     (tried {:?}); refusing to run a code-modifying wish \
+                     unconfined. Install bubblewrap, enable user namespaces, \
+                     or pass the explicit UnconfinedUnsafeOverride with an \
+                     acknowledgement string to run without confinement.",
+                    prog
+                ))
+            } else {
+                None
+            }
+        }
+        Confinement::UnconfinedUnsafeOverride { .. } => None,
+    }
+}
+
+/// Build the [`ConfineProfile`] (or `None`) for the launcher from the
+/// resolved confinement policy and the now-known worktree path.
+///
+/// For [`Confinement::UnconfinedUnsafeOverride`] this writes a loud warning
+/// to stderr.
+fn resolve_confine_profile(
+    confinement: &Confinement,
+    worktree: &Path,
+    root: &Root,
+    wish_id: &WishId,
+) -> Option<ConfineProfile> {
+    match confinement {
+        Confinement::Required {
+            network,
+            bwrap_program,
+        } => {
+            let prog = bwrap_program
+                .as_deref()
+                .unwrap_or(crate::confine::BWRAP_PROGRAM);
+            let mut profile = ConfineProfile::new(
+                worktree,
+                vec![root.wishes_dir(), root.memory_dir()],
+                network.clone(),
+                Vec::new(), // inner_argv filled in by the launcher
+            );
+            // Override the bwrap program name if injected (for tests /
+            // non-standard installs).
+            profile.bwrap_program = prog.to_owned();
+            // Also bind the specific wish dir read-only so the agent can read
+            // its instructions.
+            profile.read_only_dirs.push(root.wish_dir(wish_id));
+            Some(profile)
+        }
+        Confinement::UnconfinedUnsafeOverride { ack } => {
+            // Loud, unavoidable warning — this is the only unconfined path.
+            eprintln!(
+                "\n\
+                 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n\
+                 WARNING: running a code-modifying short loop UNCONFINED.\n\
+                 Confinement is mandatory by policy (ARCHITECTURE.md §11).\n\
+                 Override acknowledged: {ack:?}\n\
+                 This run is NOT sandboxed. Use only in controlled dev envs.\n\
+                 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
+            );
+            None
         }
     }
 }
@@ -1263,6 +1513,17 @@ mod tests {
         (tmp, root, repo, bin, wish_id)
     }
 
+    /// Build a [`ShortLoopInput`] with [`Confinement::UnconfinedUnsafeOverride`]
+    /// so composition tests run without needing bubblewrap to be available.
+    ///
+    /// **Why approach (a)?**  The composition tests (happy path, verify-fails,
+    /// no-work, etc.) drive a fake agent binary and test ENGINE LOGIC: event
+    /// emission, the state machine, reconcile integration.  Making them run
+    /// under bwrap+git-in-sandbox would require the fake-committer script to
+    /// work inside the sandbox's gitdir binding, adding fragile OS-namespace
+    /// dependencies to deterministic control-plane tests.  The confinement
+    /// POLICY is covered by dedicated, focused tests in the policy section
+    /// below, which do not require a full short-loop execution.
     fn make_input(
         root: &Root,
         repo: &Path,
@@ -1280,7 +1541,9 @@ mod tests {
             max_budget_usd: 2.00,
             daily_ceiling_usd: None,
             verify,
-            confine: None,
+            confinement: Confinement::UnconfinedUnsafeOverride {
+                ack: "test override — engine logic tests do not require bwrap".to_owned(),
+            },
             clock: None,
         }
     }
@@ -1620,5 +1883,286 @@ mod tests {
         }
         // RunOutcome type is reachable (keeps the import used in a meaningful way).
         let _ = RunOutcome::Success;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Confinement policy tests (issue #13)
+    //
+    // These tests prove the POLICY layer, not the full engine execution.
+    // They do not require bwrap to be installed; bwrap availability is made
+    // injectable via Confinement::Required { bwrap_program: Some("...") }.
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // ── P1. Default Confinement is Required, not UnconfinedUnsafeOverride ──────
+
+    #[test]
+    fn default_confinement_is_required() {
+        let c = Confinement::default();
+        assert!(
+            matches!(c, Confinement::Required { .. }),
+            "default Confinement must be Required, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn default_confinement_has_blocked_network() {
+        let c = Confinement::default();
+        match c {
+            Confinement::Required { network, .. } => {
+                assert_eq!(
+                    network,
+                    NetworkPolicy::Blocked,
+                    "default network policy must be Blocked"
+                );
+            }
+            Confinement::UnconfinedUnsafeOverride { .. } => {
+                panic!("default must be Required, not UnconfinedUnsafeOverride");
+            }
+        }
+    }
+
+    // ── P2. Required + bwrap unavailable → FailedTowardHuman, NO run spawned ───
+
+    /// Uses a fake-binary marker to prove no run was spawned.
+    #[test]
+    fn required_confinement_bwrap_unavailable_fails_toward_human_no_run() {
+        let (_tmp, root, repo, bin, wish_id) = scaffold("confine test");
+
+        // The marker file: its presence proves the fake binary was executed.
+        let marker = _tmp.path().join("AGENT_RAN");
+
+        // Write a fake agent that creates the marker then exits 0.
+        let fake = {
+            let script_path = bin.join("fake_agent_marker");
+            let script = format!(
+                "#!/bin/sh\ntouch {}\nprintf '%s' '{}'\nexit 0\n",
+                marker.display(),
+                r#"{"is_error":false,"structured_output":{"status":"completed","summary":"ran","artifacts":[]}}"#,
+            );
+            fs::write(&script_path, script.as_bytes()).expect("write");
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod");
+            script_path
+        };
+
+        let verify = VerifyConfig::new(vec![vec!["true".to_owned()]]);
+        let mut input = ShortLoopInput {
+            root: root.clone(),
+            template: ShortTemplate::default(),
+            wish_id: wish_id.clone(),
+            repo_path: repo.clone(),
+            base_ref: "main".to_owned(),
+            program: fake.to_string_lossy().into_owned(),
+            max_budget_usd: 2.00,
+            daily_ceiling_usd: None,
+            verify,
+            // Inject a definitely-nonexistent bwrap program so the probe always
+            // returns false without disabling user namespaces on this host.
+            confinement: Confinement::Required {
+                network: NetworkPolicy::Blocked,
+                bwrap_program: Some("definitely-not-a-real-bwrap-binary-xyz".to_owned()),
+            },
+            clock: None,
+        };
+
+        let outcome = run_short_loop(&mut input).expect("short loop must not error");
+
+        // Must be FailedTowardHuman with the confinement refusal reason.
+        match &outcome {
+            ShortLoopOutcome::FailedTowardHuman {
+                reason,
+                verify,
+                diff,
+                ..
+            } => {
+                assert!(
+                    reason.contains("confinement required"),
+                    "reason must mention confinement: {reason:?}"
+                );
+                assert!(
+                    reason.contains("bubblewrap"),
+                    "reason must mention bubblewrap: {reason:?}"
+                );
+                assert!(verify.is_empty(), "no verify should have run: {verify:?}");
+                assert!(diff.is_none(), "no diff before confinement refusal");
+            }
+            other => panic!("expected FailedTowardHuman, got {other:?}"),
+        }
+
+        // The agent marker must NOT exist — no run was spawned.
+        assert!(
+            !marker.exists(),
+            "the agent marker exists — the fake binary ran when confinement should have blocked it"
+        );
+
+        // The event log must contain a GateFailed event for the confinement preflight.
+        let handle = handle_of(&outcome);
+        let kinds = event_kinds(&root, &handle);
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k == "GateFailed:confinement-preflight"),
+            "GateFailed:confinement-preflight must be in the event log: {kinds:?}"
+        );
+        // No RunStarted must have been emitted.
+        assert!(
+            !kinds.contains(&"RunStarted".to_owned()),
+            "RunStarted must NOT appear when confinement is refused: {kinds:?}"
+        );
+    }
+
+    // ── P3. Built ConfineProfile has the right binds and network policy ────────
+
+    #[test]
+    fn required_confinement_builds_profile_with_correct_binds() {
+        use crate::confine::build_bwrap_argv;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = Root::new(tmp.path().join("reeve"));
+        let worktree = tmp.path().join("worktree");
+        let wish_id = WishId::from_number(1);
+
+        let confinement = Confinement::Required {
+            network: NetworkPolicy::Blocked,
+            bwrap_program: None,
+        };
+
+        // Build the profile as the engine would.
+        let profile = resolve_confine_profile(&confinement, &worktree, &root, &wish_id)
+            .expect("Required confinement must yield Some(profile)");
+
+        // Worktree must be the read-write bind.
+        assert_eq!(profile.worktree, worktree, "worktree must match");
+
+        // Wishes dir + memory dir must be in read_only_dirs.
+        let wishes = root.wishes_dir();
+        let memory = root.memory_dir();
+        assert!(
+            profile.read_only_dirs.contains(&wishes),
+            "wishes dir must be a read-only bind: {:?} not in {:?}",
+            wishes,
+            profile.read_only_dirs
+        );
+        assert!(
+            profile.read_only_dirs.contains(&memory),
+            "memory dir must be a read-only bind: {:?} not in {:?}",
+            memory,
+            profile.read_only_dirs
+        );
+
+        // Network policy must be Blocked.
+        assert_eq!(
+            profile.network,
+            NetworkPolicy::Blocked,
+            "network must be Blocked"
+        );
+
+        // Verify via build_bwrap_argv that the worktree is --bind (rw) and
+        // the wishes/memory dirs are --ro-bind (ro).
+        let profile_with_inner = crate::confine::ConfineProfile {
+            inner_argv: vec!["true".to_owned()],
+            ..profile.clone()
+        };
+        let argv = build_bwrap_argv(&profile_with_inner);
+
+        // Worktree must appear after --bind (not --ro-bind).
+        let bind_pos = argv
+            .iter()
+            .position(|a| a == "--bind")
+            .expect("--bind must be present");
+        let wt_str = worktree.to_string_lossy().into_owned();
+        assert_eq!(argv[bind_pos + 1], wt_str, "worktree source under --bind");
+        assert_eq!(argv[bind_pos + 2], wt_str, "worktree dest under --bind");
+
+        // Wishes dir must appear after --ro-bind.
+        let wishes_str = wishes.to_string_lossy().into_owned();
+        let ro_binds: Vec<(&String, &String)> = argv
+            .windows(3)
+            .filter(|w| w[0] == "--ro-bind")
+            .map(|w| (&w[1], &w[2]))
+            .collect();
+        assert!(
+            ro_binds
+                .iter()
+                .any(|(s, d)| s.as_str() == wishes_str && d.as_str() == wishes_str),
+            "wishes dir must be a --ro-bind: {ro_binds:?}"
+        );
+    }
+
+    #[test]
+    fn required_confinement_allowlist_policy_propagated() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = Root::new(tmp.path().join("reeve"));
+        let worktree = tmp.path().join("worktree");
+        let wish_id = WishId::from_number(1);
+
+        let confinement = Confinement::Required {
+            network: NetworkPolicy::AllowList {
+                proxy: "http://127.0.0.1:8080".to_owned(),
+                endpoints: vec!["api.anthropic.com".to_owned()],
+            },
+            bwrap_program: None,
+        };
+
+        let profile = resolve_confine_profile(&confinement, &worktree, &root, &wish_id)
+            .expect("Required confinement must yield Some(profile)");
+
+        match &profile.network {
+            NetworkPolicy::AllowList { proxy, endpoints } => {
+                assert_eq!(proxy, "http://127.0.0.1:8080");
+                assert_eq!(endpoints, &["api.anthropic.com".to_owned()]);
+            }
+            other => panic!("expected AllowList, got {other:?}"),
+        }
+    }
+
+    // ── P4. UnconfinedUnsafeOverride is the ONLY path without bwrap ───────────
+
+    #[test]
+    fn unconfined_override_yields_none_profile() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = Root::new(tmp.path().join("reeve"));
+        let worktree = tmp.path().join("worktree");
+        let wish_id = WishId::from_number(1);
+
+        let confinement = Confinement::UnconfinedUnsafeOverride {
+            ack: "test-ack".to_owned(),
+        };
+
+        let profile = resolve_confine_profile(&confinement, &worktree, &root, &wish_id);
+        assert!(
+            profile.is_none(),
+            "UnconfinedUnsafeOverride must yield None (no bwrap sandbox)"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_unconfined_override_regardless_of_bwrap() {
+        // Even with a fake bwrap that cannot work, the override should pass.
+        let confinement = Confinement::UnconfinedUnsafeOverride {
+            ack: "acknowledged".to_owned(),
+        };
+        let result = preflight_confinement(&confinement);
+        assert!(
+            result.is_none(),
+            "UnconfinedUnsafeOverride must pass preflight regardless of bwrap: {result:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_refuses_required_with_fake_bwrap() {
+        let confinement = Confinement::Required {
+            network: NetworkPolicy::Blocked,
+            bwrap_program: Some("definitely-not-a-real-bwrap-binary-xyz".to_owned()),
+        };
+        let result = preflight_confinement(&confinement);
+        assert!(
+            result.is_some(),
+            "Required confinement with unavailable bwrap must be refused"
+        );
+        let reason = result.unwrap();
+        assert!(reason.contains("confinement required"), "{reason:?}");
+        assert!(reason.contains("bubblewrap"), "{reason:?}");
     }
 }

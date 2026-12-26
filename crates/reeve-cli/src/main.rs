@@ -4,13 +4,13 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use reeve_core::{
     CoreError,
-    confine::{ConfineProfile, NetworkPolicy},
+    confine::NetworkPolicy,
     domain::{WishId, WishKind, WishPriority, WishStatus, WorkflowId, WorkflowStage},
     gate::{CheckKind, Gate, GateOutcome, record_user_approved, record_user_rejected, run_gate},
     layout::Root,
     short_loop::{
-        ShortLoopHandle, ShortLoopInput, ShortLoopOutcome, ShortTemplate, VerifyConfig,
-        VerifyResult, accept_short_loop, reject_short_loop, run_short_loop,
+        Confinement, ShortLoopHandle, ShortLoopInput, ShortLoopOutcome, ShortTemplate,
+        VerifyConfig, VerifyResult, accept_short_loop, reject_short_loop, run_short_loop,
     },
     status::{WishSummary, overview},
     wish::{CreateWishParams, create_wish},
@@ -156,12 +156,22 @@ struct ReviewArgs {
 /// acceptance. A second invocation with `--accept` or `--reject` records your
 /// decision.
 ///
+/// **Confinement is on by default.** The agent runs inside a bubblewrap
+/// sandbox (ARCHITECTURE.md §11, `docs/runtime-safety.md` §7). The default
+/// network policy is blocked (no egress). Pass `--proxy` to allow egress to
+/// the model API through a filtering proxy.
+///
 /// # Usage
 ///
 /// ```text
 /// reeve implement --wish W-0001 --repo /path/to/repo \
 ///     [--program claude] [--budget 2.00] [--base main] \
-///     [--verify "cargo test" --verify "cargo clippy"] [--confine]
+///     [--verify "cargo test" --verify "cargo clippy"] \
+///     [--proxy http://127.0.0.1:8080 --egress api.anthropic.com]
+///
+/// # Escape hatch (dev only — runs UNCONFINED, prints a loud warning):
+/// reeve implement --wish W-0001 --repo /path/to/repo \
+///     --allow-unconfined "I know this is unconfined (dev environment)"
 ///
 /// reeve implement --wish W-0001 --workflow WF-0001 --accept
 /// reeve implement --wish W-0001 --workflow WF-0001 --reject --reason "scope wrong"
@@ -201,9 +211,34 @@ struct ImplementArgs {
     #[arg(long, value_name = "CMD")]
     verify: Vec<String>,
 
-    /// Confine the agent in a bubblewrap sandbox (optional in M2; #13 enforces).
-    #[arg(long)]
-    confine: bool,
+    /// Egress proxy URL for the sandbox network allow-list (e.g.
+    /// `http://127.0.0.1:8080`). Set `HTTPS_PROXY` / `HTTP_PROXY` inside
+    /// the sandbox so the agent reaches the model API through the proxy.
+    ///
+    /// When omitted, the network policy is `Blocked` (no egress at all).
+    /// Requires at least one `--egress` endpoint when set.
+    #[arg(long, value_name = "URL", requires = "egress")]
+    proxy: Option<String>,
+
+    /// Model-provider endpoint(s) the proxy permits (e.g. `api.anthropic.com`).
+    ///
+    /// Repeat for multiple hosts. Used to build the sandbox `NO_PROXY` bypass
+    /// list. Required when `--proxy` is set.
+    #[arg(long, value_name = "HOST", requires = "proxy")]
+    egress: Vec<String>,
+
+    /// Run WITHOUT confinement. Dev / CI environments only.
+    ///
+    /// Pass an acknowledgement string confirming you understand the risk.
+    /// The engine prints a loud warning to stderr before running.
+    ///
+    /// Example: `--allow-unconfined "dev box, no secrets in worktree"`
+    ///
+    /// **WARNING:** this flag bypasses the mandatory confinement policy
+    /// (ARCHITECTURE.md §11). Do NOT use in production or on a machine that
+    /// holds credentials in paths reachable by the agent.
+    #[arg(long, value_name = "ACK")]
+    allow_unconfined: Option<String>,
 
     /// Workflow identifier, required with `--accept` / `--reject`.
     #[arg(long, value_name = "WF_ID")]
@@ -595,19 +630,32 @@ fn run_implement(root_path: PathBuf, args: ImplementArgs) -> Result<()> {
             .collect(),
     );
 
-    // Confinement is OPTIONAL here (#13 makes it mandatory at the policy layer).
-    let confine = if args.confine {
-        Some(ConfineProfile::new(
-            // worktree is filled in by the launcher from the profile; the engine
-            // sets the real worktree, so a placeholder here is replaced before
-            // spawn. We pass the repo path as a reasonable default.
-            repo.clone(),
-            vec![root.wish_dir(&wish_id)],
-            NetworkPolicy::Blocked,
-            Vec::new(),
-        ))
+    // Resolve the confinement policy.
+    //
+    // Default: Required with the network policy derived from --proxy / --egress.
+    // If --proxy is given, AllowList; otherwise Blocked (no egress).
+    // --allow-unconfined switches to UnconfinedUnsafeOverride (dev only).
+    let confinement = if let Some(ack) = args.allow_unconfined.clone() {
+        if ack.trim().is_empty() {
+            anyhow::bail!(
+                "--allow-unconfined requires a non-empty acknowledgement string; \
+                 e.g. --allow-unconfined \"dev box, no secrets in worktree\""
+            );
+        }
+        Confinement::UnconfinedUnsafeOverride { ack }
     } else {
-        None
+        let network = if let Some(proxy) = args.proxy.clone() {
+            NetworkPolicy::AllowList {
+                proxy,
+                endpoints: args.egress.clone(),
+            }
+        } else {
+            NetworkPolicy::Blocked
+        };
+        Confinement::Required {
+            network,
+            bwrap_program: None,
+        }
     };
 
     let mut input = ShortLoopInput {
@@ -620,7 +668,7 @@ fn run_implement(root_path: PathBuf, args: ImplementArgs) -> Result<()> {
         max_budget_usd: args.budget,
         daily_ceiling_usd: args.daily_ceiling,
         verify,
-        confine,
+        confinement,
         clock: None,
     };
 
