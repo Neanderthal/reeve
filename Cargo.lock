@@ -244,6 +244,7 @@ dependencies = [
  "anyhow",
  "clap",
  "reeve-core",
+ "serde_json",
 ]
 
 [[package]]

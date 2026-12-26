@@ -4,8 +4,9 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use reeve_core::{
     CoreError,
-    domain::{WishKind, WishPriority},
+    domain::{WishKind, WishPriority, WishStatus, WorkflowStage},
     layout::Root,
+    status::{WishSummary, overview},
     wish::{CreateWishParams, create_wish},
 };
 
@@ -175,6 +176,13 @@ struct StatusArgs {
     /// Show all wishes, not just active ones.
     #[arg(long)]
     all: bool,
+
+    /// Emit the summary as a JSON array instead of a human-readable table.
+    ///
+    /// The output is a JSON array of objects — one per wish — suitable for
+    /// piping to `jq`.  Example: `reeve status --json | jq '.[] | .id'`
+    #[arg(long)]
+    json: bool,
 }
 
 /// Placeholder used by every not-yet-implemented handler.
@@ -254,6 +262,147 @@ fn main() -> Result<()> {
         Command::Implement(_args) => not_yet_implemented("implement"),
         Command::Gate(_args) => not_yet_implemented("gate"),
         Command::Decide(_args) => not_yet_implemented("decide"),
-        Command::Status(_args) => not_yet_implemented("status"),
+        Command::Status(args) => run_status(root_path, args),
     }
+}
+
+fn run_status(root_path: PathBuf, args: StatusArgs) -> Result<()> {
+    let root = Root::new(&root_path);
+    let summaries = overview(&root).context("reading wish overview")?;
+
+    if summaries.is_empty() {
+        println!("No wishes found. Create one with: reeve wish-new \"your idea here\"");
+        return Ok(());
+    }
+
+    if args.json {
+        let json =
+            serde_json::to_string_pretty(&summaries).context("serialising overview to JSON")?;
+        println!("{json}");
+        return Ok(());
+    }
+
+    print_status_table(&summaries);
+    Ok(())
+}
+
+/// Print a compact, column-aligned, watch-friendly status table.
+///
+/// Groups wishes by attention priority: items waiting for the user come first
+/// (marked with `!`), then active/open ones, then completed and cancelled.
+fn print_status_table(summaries: &[WishSummary]) {
+    // Separate into three buckets.
+    let waiting: Vec<&WishSummary> = summaries.iter().filter(|s| s.waiting_for_you).collect();
+    let working: Vec<&WishSummary> = summaries
+        .iter()
+        .filter(|s| !s.waiting_for_you && matches!(s.status, WishStatus::Active | WishStatus::Open))
+        .collect();
+    let done: Vec<&WishSummary> = summaries
+        .iter()
+        .filter(|s| matches!(s.status, WishStatus::Completed | WishStatus::Cancelled))
+        .collect();
+
+    // Compute column widths.
+    let id_w = summaries
+        .iter()
+        .map(|s| s.id.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let status_w = 16usize; // "waiting_for_user" is 16 chars
+    let stage_w = 14usize; // "decomposition" is 13 chars
+
+    // Header.
+    println!(
+        "{:<id_w$}  {:<status_w$}  {:<stage_w$}  TITLE",
+        "ID",
+        "STATUS",
+        "STAGE",
+        id_w = id_w,
+        status_w = status_w,
+        stage_w = stage_w,
+    );
+    println!("{}", "-".repeat(id_w + 2 + status_w + 2 + stage_w + 2 + 32));
+
+    if !waiting.is_empty() {
+        println!("WAITING FOR YOU:");
+        for s in &waiting {
+            print_row(s, "!", id_w, status_w, stage_w);
+        }
+    }
+
+    if !working.is_empty() {
+        if !waiting.is_empty() {
+            println!();
+        }
+        println!("WORKING:");
+        for s in &working {
+            print_row(s, " ", id_w, status_w, stage_w);
+        }
+    }
+
+    if !done.is_empty() {
+        if !waiting.is_empty() || !working.is_empty() {
+            println!();
+        }
+        println!("DONE:");
+        for s in &done {
+            print_row(s, " ", id_w, status_w, stage_w);
+        }
+    }
+}
+
+fn print_row(s: &WishSummary, marker: &str, id_w: usize, status_w: usize, stage_w: usize) {
+    let status_str = status_label(s.status);
+    let stage_str = s.workflow_stage.map(stage_label).unwrap_or("-");
+    // Truncate title so lines stay manageable for `watch`.
+    let title = truncate(&s.title, 48);
+    println!(
+        "{marker}{:<id_w$}  {:<status_w$}  {:<stage_w$}  {}",
+        s.id,
+        status_str,
+        stage_str,
+        title,
+        id_w = id_w,
+        status_w = status_w,
+        stage_w = stage_w,
+    );
+}
+
+fn status_label(s: WishStatus) -> &'static str {
+    match s {
+        WishStatus::Open => "open",
+        WishStatus::Active => "active",
+        WishStatus::WaitingForUser => "waiting_for_user",
+        WishStatus::Completed => "completed",
+        WishStatus::Cancelled => "cancelled",
+    }
+}
+
+fn stage_label(s: WorkflowStage) -> &'static str {
+    use reeve_core::domain::WorkflowStage;
+    match s {
+        WorkflowStage::Capture => "capture",
+        WorkflowStage::Discovery => "discovery",
+        WorkflowStage::Refinement => "refinement",
+        WorkflowStage::Specification => "specification",
+        WorkflowStage::Review => "review",
+        WorkflowStage::Approval => "approval",
+        WorkflowStage::Decomposition => "decomposition",
+        WorkflowStage::Implementation => "implementation",
+        WorkflowStage::Integration => "integration",
+        WorkflowStage::Verification => "verification",
+        WorkflowStage::Completion => "completion",
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> &str {
+    if s.chars().count() <= max_chars {
+        return s;
+    }
+    // Find the byte boundary at max_chars chars.
+    s.char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| &s[..i])
+        .unwrap_or(s)
 }

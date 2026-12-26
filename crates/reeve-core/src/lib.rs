@@ -5,6 +5,7 @@ pub mod domain_serde_tests;
 pub mod ids;
 pub mod layout;
 pub mod reconcile;
+pub mod status;
 pub mod store;
 pub mod wish;
 
