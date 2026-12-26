@@ -1,6 +1,6 @@
 # Flow diagrams
 
-Three views of how reeve works, rendered inline by GitHub. They are a visual companion to `ARCHITECTURE.md`; the prose there is authoritative where they differ. Polished Excalidraw versions of the same three live in `docs/diagrams/`.
+Three views of how reeve works, rendered inline by GitHub. They are a visual companion to `ARCHITECTURE.md`; the prose there is authoritative where they differ. Each flow is given twice: a Mermaid source that GitHub renders inline, and a polished Excalidraw version (SVG) whose editable source is in [`docs/diagrams/`](diagrams/).
 
 ## 1. The workflow (`ARCHITECTURE.md` §6)
 
@@ -33,6 +33,10 @@ flowchart TD
 
 Each transition runs as `gate`: a deterministic check always, a `decide` call (rules → small model → you) where judgment is needed, and you at the key points. The specification gate is the one to hold hardest, because an early error cascades.
 
+![Workflow — Excalidraw](diagrams/workflow.svg)
+
+> Excalidraw source: [`diagrams/workflow.excalidraw`](diagrams/workflow.excalidraw)
+
 ## 2. The shape of the system (`ARCHITECTURE.md` §5)
 
 Three layers, no app in the middle. The glue never asks tmux what happened; it reads the files.
@@ -60,6 +64,10 @@ flowchart TB
     GLUE -- "write state + append events" --> STATE
 ```
 
+![System shape — Excalidraw](diagrams/system-shape.svg)
+
+> Excalidraw source: [`diagrams/system-shape.excalidraw`](diagrams/system-shape.excalidraw)
+
 ## 3. One run, and how it is reconciled (`ARCHITECTURE.md` §9, §12, §13)
 
 The filesystem is the truth channel; structured output is an optimization. A hand-run agent and a crashed run are read the same way as a glue-launched one.
@@ -85,3 +93,7 @@ flowchart TD
 ```
 
 Push, merge, and other destructive operations never happen here: the worktree has no credentials, so they pass through the glue after your approval (`ARCHITECTURE.md` §11).
+
+![One run and its reconciliation — Excalidraw](diagrams/run-reconciliation.svg)
+
+> Excalidraw source: [`diagrams/run-reconciliation.excalidraw`](diagrams/run-reconciliation.excalidraw)
