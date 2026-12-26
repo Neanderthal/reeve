@@ -2,6 +2,7 @@ pub mod budget;
 pub mod decide;
 pub mod domain;
 pub mod domain_serde_tests;
+pub mod git;
 pub mod ids;
 pub mod layout;
 pub mod reconcile;
@@ -32,6 +33,9 @@ pub enum CoreError {
 
     #[error("event log error: {reason}")]
     EventLog { reason: String },
+
+    #[error("git error: {reason}")]
+    Git { reason: String },
 
     #[error("decision error: {reason}")]
     Decision { reason: String },
