@@ -4,6 +4,7 @@ pub mod daily_budget;
 pub mod decide;
 pub mod domain;
 pub mod domain_serde_tests;
+pub mod gate;
 pub mod git;
 pub mod ids;
 pub mod launch;

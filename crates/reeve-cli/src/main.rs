@@ -4,7 +4,8 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use reeve_core::{
     CoreError,
-    domain::{WishKind, WishPriority, WishStatus, WorkflowStage},
+    domain::{WishId, WishKind, WishPriority, WishStatus, WorkflowId, WorkflowStage},
+    gate::{CheckKind, Gate, GateOutcome, record_user_approved, record_user_rejected, run_gate},
     layout::Root,
     status::{WishSummary, overview},
     wish::{CreateWishParams, create_wish},
@@ -151,11 +152,97 @@ struct ImplementArgs {
     wish: Option<String>,
 }
 
+/// Arguments for `reeve gate`.
+///
+/// A gate evaluates a deterministic check for a named wish/workflow and either
+/// exits 0 (Pass) or exits non-zero (Fail / Uncertain), so it composes in
+/// scripts and `just`-style flows.
+///
+/// # Usage examples
+///
+/// Run a command gate (exit-code judge):
+///
+/// ```
+/// reeve gate --wish W-0001 --workflow WF-0001 run --name tests -- cargo test
+/// reeve gate --wish W-0001 --workflow WF-0001 run --name lint  -- cargo clippy
+/// ```
+///
+/// Run a diff/work-present gate:
+///
+/// ```
+/// reeve gate --wish W-0001 --workflow WF-0001 diff --base <SHA> --worktree /path/to/repo
+/// ```
+///
+/// Record a human decision:
+///
+/// ```
+/// reeve gate --wish W-0001 --workflow WF-0001 approve --action specification
+/// reeve gate --wish W-0001 --workflow WF-0001 reject  --action specification --reason "..."
+/// ```
 #[derive(clap::Args)]
 struct GateArgs {
-    /// Wish identifier to run a gate for.
-    #[arg(long)]
-    wish: Option<String>,
+    /// Wish identifier (e.g. `W-0001`).
+    #[arg(long, value_name = "WISH_ID")]
+    wish: String,
+
+    /// Workflow identifier (e.g. `WF-0001`).
+    #[arg(long, value_name = "WF_ID")]
+    workflow: String,
+
+    #[command(subcommand)]
+    action: GateAction,
+}
+
+/// The gate action to perform.
+#[derive(clap::Subcommand)]
+enum GateAction {
+    /// Run a command and judge by exit code.
+    ///
+    /// Everything after `--` is the command vector (argv list, not a shell
+    /// string). Exit 0 → Pass; non-zero → Fail.
+    ///
+    /// Example: `reeve gate ... run --name tests -- cargo test --workspace`
+    Run {
+        /// Stable gate name recorded in the event log.
+        #[arg(long, value_name = "NAME")]
+        name: String,
+
+        /// Directory to run the command in (defaults to current directory).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// The command vector: program followed by its arguments.
+        #[arg(last = true, required = true, value_name = "CMD")]
+        cmd: Vec<String>,
+    },
+    /// Check that `git diff <base>..HEAD` is non-empty (work is present).
+    ///
+    /// Pass: changes detected.  Uncertain (exits non-zero): no changes detected.
+    Diff {
+        /// Base ref to diff against (commit SHA or branch name).
+        #[arg(long, value_name = "REF")]
+        base: String,
+
+        /// Path to the git worktree (defaults to current directory).
+        #[arg(long, value_name = "DIR")]
+        worktree: Option<PathBuf>,
+    },
+    /// Record an explicit human approval for a guarded action.
+    Approve {
+        /// The action being approved (e.g. `specification`, `merge`).
+        #[arg(long, value_name = "ACTION")]
+        action: String,
+    },
+    /// Record an explicit human rejection for a guarded action.
+    Reject {
+        /// The action being rejected.
+        #[arg(long, value_name = "ACTION")]
+        action: String,
+
+        /// Short human-readable reason for the rejection.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -250,6 +337,132 @@ fn run_wish_new(root_path: PathBuf, args: WishNewArgs) -> Result<()> {
     Ok(())
 }
 
+/// Exit code returned when a gate does not pass (Fail or Uncertain).
+///
+/// Non-zero so `gate` composes in scripts and `just`-style flows.
+const GATE_NON_PASS_EXIT: i32 = 1;
+
+/// Run the `gate` subcommand.
+///
+/// Resolves the wish/workflow, finds the event log, runs the check, prints
+/// the outcome, and exits non-zero if the gate did not pass.
+fn run_gate_cmd(root_path: PathBuf, args: GateArgs) -> Result<()> {
+    let wish_id =
+        WishId::parse(&args.wish).with_context(|| format!("invalid wish id: {}", args.wish))?;
+    let workflow_id = WorkflowId::parse(&args.workflow)
+        .with_context(|| format!("invalid workflow id: {}", args.workflow))?;
+
+    let root = Root::new(&root_path);
+
+    // Ensure the workflow directory exists before writing events.
+    let wf_dir = root.workflow_dir(&wish_id, &workflow_id);
+    std::fs::create_dir_all(&wf_dir)
+        .with_context(|| format!("creating workflow dir: {}", wf_dir.display()))?;
+
+    let event_log = root.workflow_events_jsonl(&wish_id, &workflow_id);
+
+    // Handle human-approval actions separately — they do not run a check.
+    match &args.action {
+        GateAction::Approve { action } => {
+            record_user_approved(&event_log, &wish_id, &workflow_id, action.clone())
+                .with_context(|| format!("recording approval for action: {action}"))?;
+            println!("approved: {action}");
+            println!("event written to: {}", event_log.display());
+            return Ok(());
+        }
+        GateAction::Reject { action, reason } => {
+            record_user_rejected(
+                &event_log,
+                &wish_id,
+                &workflow_id,
+                action.clone(),
+                reason.clone(),
+            )
+            .with_context(|| format!("recording rejection for action: {action}"))?;
+            println!("rejected: {action}");
+            println!("reason:   {reason}");
+            println!("event written to: {}", event_log.display());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Build the gate from the action.
+    let gate = build_gate(&args.action)?;
+
+    // Run the gate and emit the event.
+    let decision = run_gate(&event_log, &wish_id, &workflow_id, &gate)
+        .with_context(|| format!("running gate `{}`", gate.name))?;
+
+    // Print the outcome clearly.
+    print_gate_outcome(&gate.name, &decision.outcome);
+    println!("event log: {}", event_log.display());
+
+    // Fail toward the human: non-pass exits non-zero.
+    if !decision.proceed {
+        if decision.needs_user {
+            eprintln!();
+            eprintln!("ACTION REQUIRED: this gate needs your attention before proceeding.");
+        }
+        std::process::exit(GATE_NON_PASS_EXIT);
+    }
+
+    Ok(())
+}
+
+/// Construct a [`Gate`] from the parsed CLI action.
+fn build_gate(action: &GateAction) -> Result<Gate> {
+    match action {
+        GateAction::Run { name, dir, cmd } => {
+            let working_dir = dir
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .context("could not determine working directory; pass --dir")?;
+            Ok(Gate::new(
+                name.clone(),
+                CheckKind::Command {
+                    argv: cmd.clone(),
+                    working_dir,
+                },
+            ))
+        }
+        GateAction::Diff { base, worktree } => {
+            let worktree_path = worktree
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .context("could not determine worktree directory; pass --worktree")?;
+            Ok(Gate::new(
+                "diff-non-empty".to_owned(),
+                CheckKind::DiffNonEmpty {
+                    worktree: worktree_path,
+                    base_ref: base.clone(),
+                },
+            ))
+        }
+        GateAction::Approve { .. } | GateAction::Reject { .. } => {
+            // These are handled before reaching build_gate.
+            unreachable!("approve/reject actions handled before build_gate")
+        }
+    }
+}
+
+/// Print the gate outcome to stdout in a clear, human-readable format.
+fn print_gate_outcome(name: &str, outcome: &GateOutcome) {
+    match outcome {
+        GateOutcome::Pass => {
+            println!("gate `{name}`: PASS");
+        }
+        GateOutcome::Fail { reason } => {
+            println!("gate `{name}`: FAIL");
+            println!("reason: {reason}");
+        }
+        GateOutcome::Uncertain { reason } => {
+            println!("gate `{name}`: UNCERTAIN");
+            println!("reason: {reason}");
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root_path = resolve_root(cli.root).context("resolving root directory")?;
@@ -260,7 +473,7 @@ fn main() -> Result<()> {
         Command::Spec(_args) => not_yet_implemented("spec"),
         Command::Review(_args) => not_yet_implemented("review"),
         Command::Implement(_args) => not_yet_implemented("implement"),
-        Command::Gate(_args) => not_yet_implemented("gate"),
+        Command::Gate(args) => run_gate_cmd(root_path, args),
         Command::Decide(_args) => not_yet_implemented("decide"),
         Command::Status(args) => run_status(root_path, args),
     }
