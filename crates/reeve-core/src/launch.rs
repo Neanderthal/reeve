@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     CoreError,
     budget::{TripInfo, WatchdogGuard, new_trip_info},
+    confine::{ConfineProfile, build_bwrap_argv, confined_env},
     daily_budget::{
         DailyLimitOutcome, DayClock, SystemDayClock, check_daily_ceiling, record_run_cost,
     },
@@ -276,6 +277,20 @@ pub struct LaunchInput {
     /// Tests inject a [`crate::daily_budget::FixedDayClock`] to avoid waiting
     /// for real clock ticks.
     pub clock: Option<Box<dyn DayClock>>,
+
+    /// Optional confinement profile (`ARCHITECTURE.md` §11, issue #11).
+    ///
+    /// When `Some`, the CLI argv is wrapped in a bubblewrap sandbox
+    /// ([`build_bwrap_argv`]) and the inner environment is
+    /// [`confined_env`] (credential-starved **and** confined, with proxy
+    /// variables when the policy is an allow-list). When `None`, the run is
+    /// unconfined — allowed only for read-only inspection wishes.
+    ///
+    /// **TODO (issue #13, M2):** confinement is mandatory, not opt-in, for any
+    /// wish that modifies code or touches infrastructure. The mechanism lives
+    /// here; issue #13 enforces it at the policy layer so no code-modifying
+    /// launch path can leave this `None`.
+    pub confine: Option<ConfineProfile>,
 }
 
 /// What the launcher returns after the run finishes.
@@ -406,21 +421,36 @@ pub fn launch_run(
     )?;
 
     // ── 4. Build argv and spawn ───────────────────────────────────────────────
-    let argv = build_argv(&input.config);
-    // argv[0] is the program; argv[1..] are its arguments.
+    // The inner CLI argv. When a confinement profile is present, this is wrapped
+    // in a bubblewrap sandbox below (ARCHITECTURE.md §11, issue #11).
+    let inner_argv = build_argv(&input.config);
+
+    // ── Confinement (ARCHITECTURE.md §11, issue #11) + credential starvation ──
+    // - Unconfined (confine = None): credential-starved env only. Allowed for
+    //   read-only inspection wishes.
+    // - Confined (confine = Some): wrap the inner argv with bwrap and use the
+    //   confined env (starved + proxy vars for an allow-list policy). The inner
+    //   process is BOTH confined AND credential-starved.
+    //
+    // TODO (issue #13, M2): a code-modifying / infra-touching short loop MUST
+    // pass a confine profile; enforcement of "mandatory, not opt-in" lives in
+    // the policy layer, not here.
+    let (argv, agent_env) = match &input.confine {
+        Some(profile) => {
+            // Wrap the real CLI argv as the inner argv of the sandbox.
+            let mut profile = profile.clone();
+            profile.inner_argv = inner_argv.clone();
+            let wrapped = build_bwrap_argv(&profile);
+            let env = confined_env(&profile.network);
+            (wrapped, env)
+        }
+        None => (inner_argv.clone(), starved_env()),
+    };
+
+    // argv[0] is the program (bwrap, or the CLI directly); argv[1..] its args.
     let (program, args) = argv
         .split_first()
-        .expect("build_argv always produces at least the program name");
-
-    // ── Credential starvation (ARCHITECTURE.md §11, issue #10) ───────────────
-    // The agent child process MUST NOT inherit the launcher's credentials.
-    // We clear the environment and rebuild it from an explicit allowlist,
-    // then inject git non-interactive overrides so a push fails fast rather
-    // than hanging on a credential prompt (workspace::starved_env()).
-    //
-    // This is the DEFAULT for every launch; an unstarved launch would require
-    // an explicit, loud opt-in that does not exist yet.
-    let agent_env = starved_env();
+        .expect("argv always has at least the program name");
 
     let mut child = Command::new(program)
         .args(args)
@@ -868,6 +898,7 @@ mod tests {
             base_ref: "main".to_owned(),
             daily_ceiling_usd: None,
             clock: None,
+            confine: None,
         }
     }
 
@@ -1159,6 +1190,7 @@ mod tests {
             base_ref: "main".to_owned(),
             daily_ceiling_usd: None,
             clock: None,
+            confine: None,
         };
 
         let output = expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("launch"));
@@ -1363,6 +1395,7 @@ mod tests {
             base_ref: "main".to_owned(),
             daily_ceiling_usd: Some(1.00), // ceiling = $1, spent = $5
             clock: Some(Box::new(clock)),
+            confine: None,
         };
 
         let outcome = launch_run(&mut input, &mut NoWatchdog).expect("launch_run itself succeeds");
@@ -1440,6 +1473,7 @@ mod tests {
             base_ref: "main".to_owned(),
             daily_ceiling_usd: Some(2.00), // ceiling $2, spent $0.50 → headroom
             clock: Some(Box::new(clock)),
+            confine: None,
         };
 
         let outcome = launch_run(&mut input, &mut NoWatchdog).expect("launch");

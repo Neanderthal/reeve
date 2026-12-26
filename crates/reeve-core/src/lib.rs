@@ -1,4 +1,5 @@
 pub mod budget;
+pub mod confine;
 pub mod daily_budget;
 pub mod decide;
 pub mod domain;
