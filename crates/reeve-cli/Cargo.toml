@@ -1,0 +1,13 @@
+[package]
+name = "reeve-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "reeve"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+reeve-core.workspace = true
