@@ -20,5 +20,5 @@ tempfile = "3"
 
 # cli
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 reeve-core = { path = "crates/reeve-core" }

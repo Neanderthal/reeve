@@ -6,6 +6,7 @@ pub mod ids;
 pub mod layout;
 pub mod reconcile;
 pub mod store;
+pub mod wish;
 
 use thiserror::Error;
 

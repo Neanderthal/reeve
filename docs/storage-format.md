@@ -4,14 +4,15 @@ This defines the on-disk layout, the rules for each file type, the write discipl
 
 ## 1. Root
 
-A single configurable root, default:
+A single configurable root, default `~/.local/share/reeve/` (overridable with `--root` or the
+`REEVE_ROOT` environment variable):
 
 ```
-~/.local/share/agent-orchestrator/
+~/.local/share/reeve/
 ```
 
 ```
-agent-orchestrator/
+reeve/
 ├── config/
 │   ├── system.yaml
 │   ├── providers.yaml
