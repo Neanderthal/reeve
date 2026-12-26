@@ -229,6 +229,13 @@ fn workflow_stage_for(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// Public shim used by `board.rs` so we avoid duplicating the directory scan.
+///
+/// Scans `wishes_dir` and returns a sorted list of valid `W-NNNN` IDs.
+pub fn collect_wish_ids_pub(wishes_dir: &std::path::Path) -> Result<Vec<WishId>, CoreError> {
+    collect_wish_ids(wishes_dir)
+}
+
 /// Scan `wishes_dir` and return a sorted list of valid `W-NNNN` IDs.
 fn collect_wish_ids(wishes_dir: &std::path::Path) -> Result<Vec<WishId>, CoreError> {
     let entries = fs::read_dir(wishes_dir).map_err(|e| CoreError::Io {

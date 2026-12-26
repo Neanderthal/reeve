@@ -1,3 +1,4 @@
+pub mod board;
 pub mod budget;
 pub mod confine;
 pub mod daily_budget;
