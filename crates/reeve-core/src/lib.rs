@@ -4,6 +4,7 @@ pub mod domain;
 pub mod domain_serde_tests;
 pub mod git;
 pub mod ids;
+pub mod launch;
 pub mod layout;
 pub mod reconcile;
 pub mod status;
