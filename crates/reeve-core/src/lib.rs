@@ -13,6 +13,7 @@ pub mod reconcile;
 pub mod short_loop;
 pub mod status;
 pub mod store;
+pub mod tmux;
 pub mod wish;
 pub mod workspace;
 
@@ -42,6 +43,9 @@ pub enum CoreError {
 
     #[error("git error: {reason}")]
     Git { reason: String },
+
+    #[error("tmux error: {reason}")]
+    Tmux { reason: String },
 
     #[error("decision error: {reason}")]
     Decision { reason: String },

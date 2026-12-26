@@ -13,6 +13,7 @@ use reeve_core::{
         VerifyConfig, VerifyResult, accept_short_loop, reject_short_loop, run_short_loop,
     },
     status::{WishSummary, overview},
+    tmux::{TmuxServer, attach_hint, recreate_session, session_name},
     wish::{CreateWishParams, create_wish},
 };
 
@@ -50,6 +51,8 @@ enum Command {
     Decide(DecideArgs),
     /// Show active wishes, running agents, and what is waiting for you.
     Status(StatusArgs),
+    /// Manage the tmux session for a wish.
+    Tmux(TmuxArgs),
 }
 
 /// Arguments for `reeve wish-new`.
@@ -375,6 +378,135 @@ struct StatusArgs {
     /// piping to `jq`.  Example: `reeve status --json | jq '.[] | .id'`
     #[arg(long)]
     json: bool,
+}
+
+// ── tmux subcommand ───────────────────────────────────────────────────────────
+
+/// Arguments for `reeve tmux`.
+///
+/// Provides two small operations for managing the tmux display surface of a
+/// wish.  Neither routes control flow through tmux — that is forbidden by
+/// ARCHITECTURE.md principle 3.
+///
+/// # Usage
+///
+/// Print the session name and an attach hint:
+///
+/// ```text
+/// reeve tmux session --wish W-0001
+/// ```
+///
+/// (Re)create the session and its stage windows idempotently:
+///
+/// ```text
+/// reeve tmux ensure --wish W-0001 --stage discovery --stage specification
+/// ```
+#[derive(clap::Args)]
+struct TmuxArgs {
+    #[command(subcommand)]
+    action: TmuxAction,
+}
+
+/// The tmux operation to perform.
+#[derive(clap::Subcommand)]
+enum TmuxAction {
+    /// Print the tmux session name and the `tmux attach` command for a wish.
+    ///
+    /// Does not check whether the session actually exists.
+    Session {
+        /// Wish identifier (e.g. `W-0001`).
+        #[arg(long, value_name = "WISH_ID")]
+        wish: String,
+    },
+    /// Ensure (or recreate) the tmux session and stage windows for a wish.
+    ///
+    /// Idempotent: safe to call whether the session exists or not.  Pass
+    /// `--stage` for each workflow stage that has already been reached so
+    /// the corresponding windows are created.
+    ///
+    /// Example:
+    /// ```text
+    /// reeve tmux ensure --wish W-0001 --stage discovery --stage specification
+    /// ```
+    Ensure {
+        /// Wish identifier (e.g. `W-0001`).
+        #[arg(long, value_name = "WISH_ID")]
+        wish: String,
+        /// A workflow stage whose window should be created.
+        ///
+        /// Repeat for every stage that has been reached.
+        /// Stages without a dedicated window (e.g. `capture`) are silently
+        /// ignored.
+        #[arg(long, value_name = "STAGE")]
+        stage: Vec<StageArg>,
+    },
+}
+
+/// Clap-parseable wrapper for [`WorkflowStage`].
+#[derive(Clone, Debug, clap::ValueEnum)]
+enum StageArg {
+    Capture,
+    Discovery,
+    Refinement,
+    Specification,
+    Review,
+    Approval,
+    Decomposition,
+    Implementation,
+    Integration,
+    Verification,
+    Completion,
+}
+
+impl From<StageArg> for WorkflowStage {
+    fn from(s: StageArg) -> Self {
+        match s {
+            StageArg::Capture => WorkflowStage::Capture,
+            StageArg::Discovery => WorkflowStage::Discovery,
+            StageArg::Refinement => WorkflowStage::Refinement,
+            StageArg::Specification => WorkflowStage::Specification,
+            StageArg::Review => WorkflowStage::Review,
+            StageArg::Approval => WorkflowStage::Approval,
+            StageArg::Decomposition => WorkflowStage::Decomposition,
+            StageArg::Implementation => WorkflowStage::Implementation,
+            StageArg::Integration => WorkflowStage::Integration,
+            StageArg::Verification => WorkflowStage::Verification,
+            StageArg::Completion => WorkflowStage::Completion,
+        }
+    }
+}
+
+/// Run the `reeve tmux` subcommand.
+fn run_tmux(args: TmuxArgs) -> Result<()> {
+    match args.action {
+        TmuxAction::Session { wish } => {
+            let wish_id =
+                WishId::parse(&wish).with_context(|| format!("invalid wish id: {wish}"))?;
+            let name = session_name(&wish_id);
+            let hint = attach_hint(&wish_id);
+            println!("session: {name}");
+            println!("attach:  {hint}");
+            Ok(())
+        }
+        TmuxAction::Ensure { wish, stage } => {
+            let wish_id =
+                WishId::parse(&wish).with_context(|| format!("invalid wish id: {wish}"))?;
+            let reached: Vec<WorkflowStage> = stage.into_iter().map(WorkflowStage::from).collect();
+            let server = TmuxServer::default();
+            // ensure_session creates the session if absent; if only "session" is
+            // wanted with no stages, recreate_session handles that too.
+            let name = recreate_session(&server, &wish_id, &reached)
+                .with_context(|| format!("recreating tmux session for {wish}"))?;
+            println!("session: {name}");
+            println!("attach:  {}", attach_hint(&wish_id));
+            if reached.is_empty() {
+                println!("(no stages requested; only the overview window was ensured)");
+            } else {
+                println!("stages ensured: {}", reached.len());
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Placeholder used by every not-yet-implemented handler.
@@ -803,6 +935,7 @@ fn main() -> Result<()> {
         Command::Gate(args) => run_gate_cmd(root_path, args),
         Command::Decide(_args) => not_yet_implemented("decide"),
         Command::Status(args) => run_status(root_path, args),
+        Command::Tmux(args) => run_tmux(args),
     }
 }
 
