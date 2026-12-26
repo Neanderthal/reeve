@@ -1130,7 +1130,19 @@ mod tests {
         let (mut wd, _sink) = LiveWatchdog::new(config);
         let trip_info = new_trip_info();
 
-        let mut child = StdCommand::new(&commit_script).spawn().expect("spawn");
+        // Writing an executable then exec'ing it can race against a concurrent
+        // fork+exec in another parallel test, which transiently inherits a
+        // writable fd to the just-written script and yields ETXTBSY (os error 26).
+        // Retry briefly — this is a test-harness race, not a product condition.
+        let mut child = loop {
+            match StdCommand::new(&commit_script).spawn() {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("spawn: {e}"),
+            }
+        };
         let pid = child.id();
         let guard = wd.on_spawn(pid, &trip_info).expect("on_spawn");
 
