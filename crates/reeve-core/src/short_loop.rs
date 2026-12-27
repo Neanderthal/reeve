@@ -84,7 +84,10 @@ use crate::{
     },
     gate::{CheckKind, Gate, GateOutcome, record_user_approved, record_user_rejected, run_gate},
     ids::task_branch_name,
-    launch::{ClaudeCodeConfig, LaunchInput, LaunchOutcome, NoWatchdog, launch_run},
+    launch::{
+        AgentCommand, ClaudeCodeConfig, LaunchInput, LaunchOutcome, NoWatchdog, OpenCodeConfig,
+        launch_run,
+    },
     layout::Root,
     reconcile::{ReconciledRun, reconcile_run},
     store::events::{
@@ -249,6 +252,24 @@ impl VerifyConfig {
     }
 }
 
+// ── Runtime selection ──────────────────────────────────────────────────────────
+
+/// Which agent-CLI runtime the short loop should use.
+///
+/// `ClaudeCode` (the default) drives `claude` and uses reeve's structured
+/// output fast path. `OpenCode` drives `opencode` and relies entirely on the
+/// filesystem reconciliation path (git commits + exit code) because OpenCode's
+/// JSON output does not match reeve's envelope schema
+/// (`docs/runtime-adapters.md` §1, `ARCHITECTURE.md` §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentRuntime {
+    /// Use Claude Code (`claude`). Structured output fast path is available.
+    #[default]
+    ClaudeCode,
+    /// Use OpenCode (`opencode`). Reconciliation is always from git.
+    OpenCode,
+}
+
 // ── Engine input ───────────────────────────────────────────────────────────────
 
 /// Everything the short-loop engine needs for one run.
@@ -269,8 +290,16 @@ pub struct ShortLoopInput {
     pub repo_path: PathBuf,
     /// The git ref the worktree branches from (e.g. `"main"`).
     pub base_ref: String,
-    /// The agent program (`"claude"`, or a fake binary path in tests).
+    /// The agent program (`"claude"` / `"opencode"`, or a fake binary path in tests).
     pub program: String,
+    /// Which agent-CLI runtime to use. Default: [`AgentRuntime::ClaudeCode`].
+    pub runtime: AgentRuntime,
+    /// Model specifier passed to the agent CLI (e.g. `"anthropic/claude-haiku-4-5"`).
+    ///
+    /// For OpenCode, forwarded as `--model <M>`. For Claude Code, unused for now
+    /// (Claude picks its model via its own config; a future flag may be added).
+    /// `None` lets each CLI use its configured default.
+    pub model: Option<String>,
     /// Per-run cost ceiling forwarded to the launcher.
     pub max_budget_usd: f64,
     /// Global daily spend ceiling forwarded to the launcher (`None` disables it).
@@ -395,7 +424,14 @@ pub fn run_short_loop(input: &mut ShortLoopInput) -> Result<ShortLoopOutcome, Co
         task_id: task_id.clone(),
     };
 
-    let event_log = scaffold_workflow(&input.root, &wish, &workflow_id, &task_id, &input.template)?;
+    let event_log = scaffold_workflow(
+        &input.root,
+        &wish,
+        &workflow_id,
+        &task_id,
+        &input.template,
+        input.runtime,
+    )?;
 
     // Walk the template. The data drives the engine; a step the template does
     // not name is not run.
@@ -584,16 +620,27 @@ fn do_implement(
     let confine =
         resolve_confine_profile(&input.confinement, &worktree, &input.root, &handle.wish_id);
 
-    // ── Launch the agent ──────────────────────────────────────────────────────
-    let mut launch_input = LaunchInput {
-        config: ClaudeCodeConfig {
+    // ── Build the agent command for the selected runtime ──────────────────────
+    let agent_command = match input.runtime {
+        AgentRuntime::ClaudeCode => AgentCommand::Claude(ClaudeCodeConfig {
             program: input.program.clone(),
             prompt,
             schema_path: None,
             max_budget_usd: input.max_budget_usd,
             worktree: worktree.clone(),
             add_dirs: vec![input.root.wish_dir(&handle.wish_id)],
-        },
+        }),
+        AgentRuntime::OpenCode => AgentCommand::OpenCode(OpenCodeConfig {
+            program: input.program.clone(),
+            prompt,
+            model: input.model.clone(),
+            worktree: worktree.clone(),
+        }),
+    };
+
+    // ── Launch the agent ──────────────────────────────────────────────────────
+    let mut launch_input = LaunchInput {
+        command: agent_command,
         wish_id: handle.wish_id.clone(),
         workflow_id: handle.workflow_id.clone(),
         task_id: Some(handle.task_id.clone()),
@@ -1009,6 +1056,7 @@ fn scaffold_workflow(
     workflow_id: &WorkflowId,
     task_id: &TaskId,
     template: &ShortTemplate,
+    runtime: AgentRuntime,
 ) -> Result<PathBuf, CoreError> {
     let wish_id = &wish.id;
 
@@ -1054,13 +1102,17 @@ fn scaffold_workflow(
         }),
     )?;
 
+    let runtime_name = match runtime {
+        AgentRuntime::ClaudeCode => "claude-code",
+        AgentRuntime::OpenCode => "opencode",
+    };
     let task = Task {
         id: task_id.clone(),
         title: task_title,
         status: TaskStatus::Pending,
         agent: TaskAgent {
             profile: AGENT_PROFILE.to_owned(),
-            runtime: "claude-code".to_owned(),
+            runtime: runtime_name.to_owned(),
             model: None,
         },
         dependencies: Vec::new(),
@@ -1538,6 +1590,8 @@ mod tests {
             repo_path: repo.to_owned(),
             base_ref: "main".to_owned(),
             program: program.to_string_lossy().into_owned(),
+            runtime: AgentRuntime::ClaudeCode,
+            model: None,
             max_budget_usd: 2.00,
             daily_ceiling_usd: None,
             verify,
@@ -1954,6 +2008,8 @@ mod tests {
             repo_path: repo.clone(),
             base_ref: "main".to_owned(),
             program: fake.to_string_lossy().into_owned(),
+            runtime: AgentRuntime::ClaudeCode,
+            model: None,
             max_budget_usd: 2.00,
             daily_ceiling_usd: None,
             verify,
@@ -2164,5 +2220,101 @@ mod tests {
         let reason = result.unwrap();
         assert!(reason.contains("confinement required"), "{reason:?}");
         assert!(reason.contains("bubblewrap"), "{reason:?}");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // OpenCode short-loop tests (issue #25)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Write a fake `opencode` that makes a git commit (so DiffNonEmpty passes)
+    /// and prints OpenCode's own JSON shape (not reeve's envelope) to stdout.
+    fn write_fake_opencode_committer(dir: &Path, file_name: &str) -> PathBuf {
+        let script_path = dir.join("fake_opencode_committer");
+        // OpenCode's output has "type":"message", NOT "is_error"/"structured_output".
+        let opencode_json = r#"{"type":"message","content":"done"}"#;
+        let script = format!(
+            "#!/bin/sh\n\
+             set -e\n\
+             printf 'opencode work\\n' > {file}\n\
+             git add -A\n\
+             git -c user.email=agent@reeve.invalid -c user.name='Reeve Agent' \
+             commit -q -m 'opencode implements the thing'\n\
+             printf '%s' '{json}'\n\
+             exit 0\n",
+            file = file_name,
+            json = opencode_json,
+        );
+        fs::write(&script_path, script.as_bytes()).expect("write fake_opencode_committer");
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+        script_path
+    }
+
+    // ── OpenCode short loop: reaches WaitingForAcceptance, diff surfaced ──────
+
+    #[test]
+    fn opencode_short_loop_reaches_waiting_for_acceptance_with_diff() {
+        let (_tmp, root, repo, bin, wish_id) = scaffold("opencode task");
+        let fake = write_fake_opencode_committer(&bin, "opencode_work.txt");
+        let verify = VerifyConfig::new(vec![vec!["true".to_owned()]]);
+
+        let mut input = ShortLoopInput {
+            root: root.clone(),
+            template: ShortTemplate::default(),
+            wish_id: wish_id.clone(),
+            repo_path: repo,
+            base_ref: "main".to_owned(),
+            program: fake.to_string_lossy().into_owned(),
+            // Drive the opencode runtime path.
+            runtime: AgentRuntime::OpenCode,
+            model: Some("anthropic/claude-haiku-4-5".to_owned()),
+            max_budget_usd: 2.00,
+            daily_ceiling_usd: None,
+            verify,
+            // No bwrap needed: unconfined for engine logic tests.
+            confinement: Confinement::UnconfinedUnsafeOverride {
+                ack: "test override — opencode engine logic test".to_owned(),
+            },
+            clock: None,
+        };
+
+        let outcome = run_short_loop(&mut input).expect("opencode short loop");
+
+        // Must reach WAITING-FOR-ACCEPTANCE, same as the Claude path.
+        match &outcome {
+            ShortLoopOutcome::WaitingForAcceptance { diff, verify, .. } => {
+                // The commit made by the fake opencode IS surfaced (filesystem path).
+                assert!(
+                    !diff.commit_subjects.is_empty(),
+                    "diff must show the opencode commit: {diff:?}"
+                );
+                assert!(
+                    diff.commit_subjects.iter().any(|s| s.contains("opencode")),
+                    "commit subject must mention opencode: {:?}",
+                    diff.commit_subjects
+                );
+                assert!(
+                    verify.iter().all(|r| r.is_pass()),
+                    "all verify gates must pass: {verify:?}"
+                );
+            }
+            other => panic!("expected WaitingForAcceptance, got {other:?}"),
+        }
+
+        // The event log must contain RunStarted and RunSucceeded.
+        let handle = handle_of(&outcome);
+        let kinds = event_kinds(&root, &handle);
+        assert!(kinds.contains(&"RunStarted".to_owned()), "{kinds:?}");
+        assert!(kinds.contains(&"RunSucceeded".to_owned()), "{kinds:?}");
+        assert!(
+            kinds.iter().any(|k| k == "GatePassed:diff-non-empty"),
+            "diff-non-empty gate must pass: {kinds:?}"
+        );
+        // The engine must NOT have self-accepted.
+        assert!(
+            !kinds.contains(&"UserApproved".to_owned()),
+            "must NOT be auto-approved: {kinds:?}"
+        );
     }
 }

@@ -10,8 +10,9 @@ use reeve_core::{
     gate::{CheckKind, Gate, GateOutcome, record_user_approved, record_user_rejected, run_gate},
     layout::Root,
     short_loop::{
-        Confinement, ShortLoopHandle, ShortLoopInput, ShortLoopOutcome, ShortTemplate,
-        VerifyConfig, VerifyResult, accept_short_loop, reject_short_loop, run_short_loop,
+        AgentRuntime, Confinement, ShortLoopHandle, ShortLoopInput, ShortLoopOutcome,
+        ShortTemplate, VerifyConfig, VerifyResult, accept_short_loop, reject_short_loop,
+        run_short_loop,
     },
     tmux::{TmuxServer, attach_hint, recreate_session, session_name},
     wish::{CreateWishParams, create_wish},
@@ -123,6 +124,25 @@ enum KindArg {
     Standing,
 }
 
+/// Clap-parseable wrapper for [`AgentRuntime`].
+#[derive(Clone, Debug, clap::ValueEnum, Default)]
+enum RuntimeArg {
+    /// Claude Code (`claude`). Structured-output fast path available.
+    #[default]
+    Claude,
+    /// OpenCode (`opencode`). Reconciliation is always from git.
+    Opencode,
+}
+
+impl From<RuntimeArg> for AgentRuntime {
+    fn from(r: RuntimeArg) -> Self {
+        match r {
+            RuntimeArg::Claude => AgentRuntime::ClaudeCode,
+            RuntimeArg::Opencode => AgentRuntime::OpenCode,
+        }
+    }
+}
+
 impl From<KindArg> for WishKind {
     fn from(k: KindArg) -> Self {
         match k {
@@ -196,8 +216,28 @@ struct ImplementArgs {
     base: String,
 
     /// The agent program to launch (overridable for tests / other CLIs).
-    #[arg(long, value_name = "PROGRAM", default_value = "claude")]
-    program: String,
+    ///
+    /// When `--runtime opencode`, this defaults to `"opencode"` and overrides
+    /// the binary to use. When `--runtime claude` (the default), it defaults to
+    /// `"claude"`.
+    #[arg(long, value_name = "PROGRAM")]
+    program: Option<String>,
+
+    /// Which agent-CLI runtime to use (`claude` or `opencode`).
+    ///
+    /// Default: `claude` (Claude Code). Pass `opencode` to drive `opencode run`
+    /// instead. The result is always reconciled from git commits and the exit
+    /// code; for Claude the structured-output fast path is also available.
+    #[arg(long, value_name = "RUNTIME", default_value = "claude")]
+    runtime: RuntimeArg,
+
+    /// Model specifier forwarded to the agent CLI (e.g. `anthropic/claude-haiku-4-5`).
+    ///
+    /// For `--runtime opencode`: passed as `--model <M>`.
+    /// For `--runtime claude`: not used (Claude picks its model via its own config).
+    /// Omit to use each CLI's configured default.
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
 
     /// Per-run cost ceiling in USD, forwarded to the launcher.
     #[arg(long, value_name = "USD", default_value = "2.00")]
@@ -798,13 +838,22 @@ fn run_implement(root_path: PathBuf, args: ImplementArgs) -> Result<()> {
         }
     };
 
+    // Resolve the runtime and default program name.
+    let runtime: AgentRuntime = args.runtime.clone().into();
+    let program = args.program.clone().unwrap_or_else(|| match runtime {
+        AgentRuntime::ClaudeCode => "claude".to_owned(),
+        AgentRuntime::OpenCode => "opencode".to_owned(),
+    });
+
     let mut input = ShortLoopInput {
         root: root.clone(),
         template: ShortTemplate::default(),
         wish_id,
         repo_path: repo,
         base_ref: args.base.clone(),
-        program: args.program.clone(),
+        program,
+        runtime,
+        model: args.model.clone(),
         max_budget_usd: args.budget,
         daily_ceiling_usd: args.daily_ceiling,
         verify,

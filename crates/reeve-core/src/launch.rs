@@ -8,11 +8,16 @@
 //!
 //! - [`RuntimeCapabilities`] — a typed declaration of what a launch script's
 //!   CLI supports (resume, structured output, mid-run messaging). The Claude
-//!   Code capabilities are in [`CLAUDE_CODE_CAPABILITIES`].
-//! - [`ClaudeCodeConfig`] — the knobs needed to build Claude Code's argv.
+//!   Code capabilities are in [`CLAUDE_CODE_CAPABILITIES`]; the OpenCode
+//!   capabilities are in [`OPENCODE_CAPABILITIES`].
+//! - [`ClaudeCodeConfig`] / [`OpenCodeConfig`] — the knobs needed to build
+//!   each CLI's argv.
+//! - [`AgentCommand`] — a typed union of the two CLI configs, with methods to
+//!   build the argv, query capabilities, and name the runtime.
 //! - [`build_argv`] — assemble the `Vec<String>` argv from a [`ClaudeCodeConfig`];
 //!   no shell string is ever used (`.claude/rules/io-and-processes.md`).
-//! - [`LaunchInput`] — everything the launcher needs for one run: config,
+//! - [`build_opencode_argv`] — the same for [`OpenCodeConfig`].
+//! - [`LaunchInput`] — everything the launcher needs for one run: command,
 //!   workflow context, and the paths the run record will reference.
 //! - [`LaunchOutput`] — what the launcher returns: the allocated [`RunId`],
 //!   the run directory, and a ready-made [`ReconcileInput`] the caller passes
@@ -110,6 +115,29 @@ pub const CLAUDE_CODE_CAPABILITIES: RuntimeCapabilities = RuntimeCapabilities {
     streaming_usage_events: false,
 };
 
+/// Capabilities for OpenCode (`opencode`).
+///
+/// `structured_output` is `false`: OpenCode's `--format json` output is
+/// OpenCode's own schema, not reeve's `is_error`/`structured_output` envelope.
+/// The launcher still writes stdout to `result.json` verbatim, but
+/// [`crate::reconcile::reconcile_run`] will not find a matching schema and will
+/// fall back to the filesystem path (git commits + changed files + exit code)
+/// automatically — this is the baseline path, not second-class
+/// (`docs/runtime-adapters.md` §1, `ARCHITECTURE.md` §9).
+///
+/// `resume` is `true`: OpenCode supports `--continue`/`--session` for resuming
+/// a previous session (not yet wired into the short loop, deferred).
+///
+/// `--auto` (auto-approve permissions) is REQUIRED for unattended runs.
+/// Reeve's confinement and credential-starvation are what bound the agent;
+/// without `--auto`, OpenCode prompts interactively and blocks the run.
+pub const OPENCODE_CAPABILITIES: RuntimeCapabilities = RuntimeCapabilities {
+    resume: true,
+    structured_output: false,
+    mid_run_messaging: false,
+    streaming_usage_events: false,
+};
+
 // ── Claude Code argv builder ──────────────────────────────────────────────────
 
 /// Configuration for one Claude Code invocation.
@@ -147,6 +175,158 @@ pub struct ClaudeCodeConfig {
 
     /// Directories added with `--add-dir` (wishes dir, memory dir, etc.).
     pub add_dirs: Vec<PathBuf>,
+}
+
+/// Configuration for one OpenCode invocation.
+///
+/// Every field that varies between runs is here; the flags that are always
+/// constant (`run`, `--auto`, `--format json`) are added by
+/// [`build_opencode_argv`].
+///
+/// Unlike Claude Code, OpenCode has no `--max-budget-usd` flag and no
+/// `--add-dir` flag. The per-run cost cap is enforced only by reeve's external
+/// watchdog (issue #8). The worktree and read-only dirs are bound by the
+/// confinement profile (bubblewrap), not by CLI flags.
+///
+/// **`--auto` is required for unattended runs**: without it, OpenCode prompts
+/// interactively and blocks. Reeve's confinement and credential-starvation
+/// provide the actual security boundary — `--auto` only controls OpenCode's
+/// internal permission prompts.
+#[derive(Debug, Clone)]
+pub struct OpenCodeConfig {
+    /// Path to the `opencode` binary, or just `"opencode"` to find it on `PATH`.
+    ///
+    /// **Override this in tests** to inject a fake binary; never build a shell
+    /// string from it (`io-and-processes.md`).
+    pub program: String,
+
+    /// The assembled prompt text. Passed as the trailing positional message.
+    pub prompt: String,
+
+    /// Model specifier forwarded to `--model` (e.g. `"anthropic/claude-haiku-4-5"`,
+    /// `"deepseek/deepseek-flash"`). `None` omits the flag and lets OpenCode use
+    /// its configured default.
+    pub model: Option<String>,
+
+    /// The git worktree the agent should work in. Used as the process's working
+    /// directory (OpenCode operates in the CWD); **not** passed as an argument.
+    pub worktree: PathBuf,
+}
+
+/// Build the `Vec<String>` argv for an OpenCode invocation.
+///
+/// The first element is the program itself (`config.program`), so this slice
+/// is suitable for `std::process::Command::new(argv[0]).args(&argv[1..])`.
+///
+/// # Guarantees
+///
+/// - `run` subcommand is always present.
+/// - `--auto` is **always** included (required for unattended runs).
+/// - `--format json` is **always** included (machine-readable output).
+/// - `--model <M>` is added only when `model` is `Some`.
+/// - The prompt is the **last** element (trailing positional message).
+/// - **No shell string** is ever constructed; the result is a list of tokens.
+///
+/// # OpenCode and reeve's structured result
+///
+/// OpenCode's JSON output is its own schema, not reeve's `is_error`/
+/// `structured_output` envelope. The launcher writes stdout to `result.json`
+/// verbatim, and [`crate::reconcile::reconcile_run`] will not find a matching
+/// schema — it falls back to the filesystem path automatically (git commits +
+/// changed files + exit code). This is the baseline path documented in
+/// `ARCHITECTURE.md` §9 and is not second-class.
+pub fn build_opencode_argv(config: &OpenCodeConfig) -> Vec<String> {
+    // Fixed prefix: program + subcommand + always-on flags.
+    let mut argv = vec![
+        config.program.clone(),
+        "run".to_owned(),
+        "--auto".to_owned(),
+        "--format".to_owned(),
+        "json".to_owned(),
+    ];
+
+    // Model specifier (optional).
+    if let Some(model) = &config.model {
+        argv.push("--model".to_owned());
+        argv.push(model.clone());
+    }
+
+    // Prompt as the LAST element (trailing positional message).
+    argv.push(config.prompt.clone());
+
+    argv
+}
+
+// ── Unified agent command ─────────────────────────────────────────────────────
+
+/// A typed union of the CLI configs for the two supported agent runtimes.
+///
+/// Pass this as [`LaunchInput::command`] to [`launch_run`]. The enum provides
+/// a uniform interface (`build_argv`, `capabilities`, `program`, `prompt`,
+/// `worktree`, `runtime_name`) so the launcher does not need to know which
+/// runtime is in use.
+///
+/// Adding a third runtime means adding a new variant here and implementing
+/// the methods — the launcher itself is unchanged.
+#[derive(Debug, Clone)]
+pub enum AgentCommand {
+    /// A Claude Code invocation.
+    Claude(ClaudeCodeConfig),
+    /// An OpenCode invocation.
+    OpenCode(OpenCodeConfig),
+}
+
+impl AgentCommand {
+    /// Build the full argv list for this command.
+    ///
+    /// `argv[0]` is the program; `argv[1..]` are its arguments.
+    /// No shell string is ever constructed.
+    pub fn build_argv(&self) -> Vec<String> {
+        match self {
+            Self::Claude(c) => build_argv(c),
+            Self::OpenCode(c) => build_opencode_argv(c),
+        }
+    }
+
+    /// Capability declaration for this runtime.
+    pub fn capabilities(&self) -> RuntimeCapabilities {
+        match self {
+            Self::Claude(_) => CLAUDE_CODE_CAPABILITIES,
+            Self::OpenCode(_) => OPENCODE_CAPABILITIES,
+        }
+    }
+
+    /// The program name / path (argv[0] before wrapping in bwrap).
+    pub fn program(&self) -> &str {
+        match self {
+            Self::Claude(c) => &c.program,
+            Self::OpenCode(c) => &c.program,
+        }
+    }
+
+    /// The assembled prompt text.
+    pub fn prompt(&self) -> &str {
+        match self {
+            Self::Claude(c) => &c.prompt,
+            Self::OpenCode(c) => &c.prompt,
+        }
+    }
+
+    /// The git worktree the agent should work in (process CWD).
+    pub fn worktree(&self) -> &Path {
+        match self {
+            Self::Claude(c) => &c.worktree,
+            Self::OpenCode(c) => &c.worktree,
+        }
+    }
+
+    /// A stable string identifying the runtime (written into `run.yaml`).
+    pub fn runtime_name(&self) -> &'static str {
+        match self {
+            Self::Claude(_) => "claude-code",
+            Self::OpenCode(_) => "opencode",
+        }
+    }
 }
 
 /// Build the `Vec<String>` argv for a Claude Code invocation.
@@ -241,8 +421,11 @@ pub struct RunRecord {
 
 /// Everything the launcher needs to execute one run.
 pub struct LaunchInput {
-    /// CLI configuration (program, prompt, schema, budget, cwd, add-dirs).
-    pub config: ClaudeCodeConfig,
+    /// The agent command: which runtime to use and all its per-run parameters.
+    ///
+    /// Use [`AgentCommand::Claude`] for Claude Code and
+    /// [`AgentCommand::OpenCode`] for OpenCode.
+    pub command: AgentCommand,
 
     /// Workflow context, used to attribute events and write the run record.
     pub wish_id: WishId,
@@ -402,7 +585,7 @@ pub fn launch_run(
 
     // ── 2. Write prompt.md verbatim ───────────────────────────────────────────
     let prompt_path = input.root.run_prompt_md(&run_id);
-    write_file_atomic(&prompt_path, input.config.prompt.as_bytes())?;
+    write_file_atomic(&prompt_path, input.command.prompt().as_bytes())?;
 
     // ── 3. Append RunStarted (event first — log of record) ───────────────────
     let started_at = now_utc_rfc3339();
@@ -423,7 +606,7 @@ pub fn launch_run(
     // ── 4. Build argv and spawn ───────────────────────────────────────────────
     // The inner CLI argv. When a confinement profile is present, this is wrapped
     // in a bubblewrap sandbox below (ARCHITECTURE.md §11, issue #11).
-    let inner_argv = build_argv(&input.config);
+    let inner_argv = input.command.build_argv();
 
     // ── Confinement (ARCHITECTURE.md §11, issue #11) + credential starvation ──
     // - Unconfined (confine = None): credential-starved env only. Allowed for
@@ -454,7 +637,7 @@ pub fn launch_run(
 
     let mut child = Command::new(program)
         .args(args)
-        .current_dir(&input.config.worktree)
+        .current_dir(input.command.worktree())
         .env_clear()
         .envs(&agent_env)
         .stdout(Stdio::piped())
@@ -533,7 +716,7 @@ pub fn launch_run(
         workflow_id: input.workflow_id.clone(),
         wish_id: input.wish_id.clone(),
         agent_profile: input.agent_profile.clone(),
-        runtime: "claude-code".to_owned(),
+        runtime: input.command.runtime_name().to_owned(),
         started_at: started_at.clone(),
         ended_at: ended_at.clone(),
         exit_code,
@@ -871,7 +1054,7 @@ mod tests {
         WorkflowId::from_number(1)
     }
 
-    /// Build a minimal [`LaunchInput`] pointing at a fake binary and a temp root.
+    /// Build a minimal [`LaunchInput`] pointing at a fake Claude binary and a temp root.
     /// No daily ceiling; uses the system clock (safe in tests with no ceiling set).
     fn make_input(
         program: &str,
@@ -881,14 +1064,14 @@ mod tests {
         event_log: PathBuf,
     ) -> LaunchInput {
         LaunchInput {
-            config: ClaudeCodeConfig {
+            command: AgentCommand::Claude(ClaudeCodeConfig {
                 program: program.to_owned(),
                 prompt: prompt.to_owned(),
                 schema_path: None,
                 max_budget_usd: 2.00,
                 worktree,
                 add_dirs: vec![],
-            },
+            }),
             wish_id: w1(),
             workflow_id: wf1(),
             task_id: None,
@@ -927,6 +1110,21 @@ mod tests {
         // The other flags are false in M1; assert they are explicitly set.
         const { assert!(!CLAUDE_CODE_CAPABILITIES.resume) }
         const { assert!(!CLAUDE_CODE_CAPABILITIES.mid_run_messaging) }
+    }
+
+    #[test]
+    fn opencode_capabilities_structured_output_is_false() {
+        // OpenCode's JSON output is its own schema, not reeve's envelope.
+        // The launcher falls back to filesystem reconciliation for all opencode runs.
+        const {
+            assert!(
+                !OPENCODE_CAPABILITIES.structured_output,
+                "OpenCode must declare structured_output = false"
+            );
+        }
+        const { assert!(OPENCODE_CAPABILITIES.resume) }
+        const { assert!(!OPENCODE_CAPABILITIES.mid_run_messaging) }
+        const { assert!(!OPENCODE_CAPABILITIES.streaming_usage_events) }
     }
 
     // ── 2. argv construction ──────────────────────────────────────────────────
@@ -1005,6 +1203,103 @@ mod tests {
         };
         let argv = build_argv(&config);
         assert_eq!(argv[0], "/usr/local/bin/fake-claude");
+    }
+
+    // ── 2b. OpenCode argv construction ────────────────────────────────────────
+
+    #[test]
+    fn opencode_argv_contains_required_flags_no_model() {
+        let config = OpenCodeConfig {
+            program: "opencode".to_owned(),
+            prompt: "do X".to_owned(),
+            model: None,
+            worktree: PathBuf::from("/tmp/wt"),
+        };
+        let argv = build_opencode_argv(&config);
+
+        assert_eq!(argv[0], "opencode", "program is argv[0]");
+        assert!(argv.contains(&"run".to_owned()), "run subcommand present");
+        assert!(argv.contains(&"--auto".to_owned()), "--auto always present");
+        assert!(
+            argv.contains(&"--format".to_owned()),
+            "--format always present"
+        );
+        assert!(
+            argv.contains(&"json".to_owned()),
+            "json format value present"
+        );
+        // No --model when model is None.
+        assert!(
+            !argv.contains(&"--model".to_owned()),
+            "--model must be absent when model is None"
+        );
+        // Prompt is the LAST element.
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("do X"),
+            "prompt must be the last element"
+        );
+    }
+
+    #[test]
+    fn opencode_argv_includes_model_when_set() {
+        let config = OpenCodeConfig {
+            program: "opencode".to_owned(),
+            prompt: "do X".to_owned(),
+            model: Some("anthropic/claude-haiku-4-5".to_owned()),
+            worktree: PathBuf::from("/tmp/wt"),
+        };
+        let argv = build_opencode_argv(&config);
+
+        assert!(argv.contains(&"--model".to_owned()), "--model flag present");
+        assert!(
+            argv.contains(&"anthropic/claude-haiku-4-5".to_owned()),
+            "model value present"
+        );
+        // Prompt is still the LAST element (after the model).
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("do X"),
+            "prompt must still be the last element when --model is set"
+        );
+    }
+
+    #[test]
+    fn opencode_argv_program_is_injectable() {
+        let config = OpenCodeConfig {
+            program: "/usr/local/bin/fake-opencode".to_owned(),
+            prompt: "x".to_owned(),
+            model: None,
+            worktree: PathBuf::from("/tmp/wt"),
+        };
+        let argv = build_opencode_argv(&config);
+        assert_eq!(argv[0], "/usr/local/bin/fake-opencode");
+    }
+
+    #[test]
+    fn opencode_argv_sample_matches_expected_shape() {
+        // Demonstrate the exact argv produced for the documented sample.
+        // program="opencode", model=Some("anthropic/claude-haiku-4-5"), prompt="do X"
+        let config = OpenCodeConfig {
+            program: "opencode".to_owned(),
+            prompt: "do X".to_owned(),
+            model: Some("anthropic/claude-haiku-4-5".to_owned()),
+            worktree: PathBuf::from("/tmp/wt"),
+        };
+        let argv = build_opencode_argv(&config);
+        assert_eq!(
+            argv,
+            vec![
+                "opencode",
+                "run",
+                "--auto",
+                "--format",
+                "json",
+                "--model",
+                "anthropic/claude-haiku-4-5",
+                "do X",
+            ]
+        );
     }
 
     // ── 3. Successful launch ──────────────────────────────────────────────────
@@ -1173,14 +1468,14 @@ mod tests {
         let fake = write_fake_claude(&bin_dir, valid_envelope, "", 0);
 
         let mut input = LaunchInput {
-            config: ClaudeCodeConfig {
+            command: AgentCommand::Claude(ClaudeCodeConfig {
                 program: fake.to_str().expect("path").to_owned(),
                 prompt: "implement it".to_owned(),
                 schema_path: None,
                 max_budget_usd: 2.00,
                 worktree: wt_dir.clone(),
                 add_dirs: vec![],
-            },
+            }),
             wish_id: w1(),
             workflow_id: wf1(),
             task_id: None,
@@ -1378,14 +1673,14 @@ mod tests {
 
         // Launch with a ceiling below the already-recorded spend.
         let mut input = LaunchInput {
-            config: ClaudeCodeConfig {
+            command: AgentCommand::Claude(ClaudeCodeConfig {
                 program: fake.to_str().expect("path").to_owned(),
                 prompt: "should not run".to_owned(),
                 schema_path: None,
                 max_budget_usd: 2.00,
                 worktree: wt_dir.clone(),
                 add_dirs: vec![],
-            },
+            }),
             wish_id: w1(),
             workflow_id: wf1(),
             task_id: None,
@@ -1456,14 +1751,14 @@ mod tests {
         record_run_cost(&ledger_path, &clock, 0.50, 0, 0, 0).expect("pre-seed");
 
         let mut input = LaunchInput {
-            config: ClaudeCodeConfig {
+            command: AgentCommand::Claude(ClaudeCodeConfig {
                 program: fake.to_str().expect("path").to_owned(),
                 prompt: "run me".to_owned(),
                 schema_path: None,
                 max_budget_usd: 2.00,
                 worktree: wt_dir.clone(),
                 add_dirs: vec![],
-            },
+            }),
             wish_id: w1(),
             workflow_id: wf1(),
             task_id: None,
@@ -1592,5 +1887,188 @@ mod tests {
             dump.contains("GIT_TERMINAL_PROMPT=0"),
             "GIT_TERMINAL_PROMPT=0 must be in child env:\n{dump}"
         );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // OpenCode integration tests (issue #25)
+    // ══════════════════════════════════════════════════════════════════════════
+    //
+    // These tests prove:
+    //   (a) build_opencode_argv produces the right argv shape.
+    //   (b) OPENCODE_CAPABILITIES.structured_output is false.
+    //   (c) A fake opencode binary (shell script) that makes a git commit and
+    //       prints NON-schema JSON → launch_run succeeds, result.json written,
+    //       but reconcile_run takes FilesystemFallback (not StructuredOutput)
+    //       and still surfaces the commit.
+    //
+    // No real `opencode` binary is called anywhere.
+
+    /// Write a fake `opencode` script that:
+    ///   - prints OpenCode's own JSON shape (NOT reeve's envelope) to stdout,
+    ///   - exits 0.
+    ///
+    /// Note: this script does NOT make a git commit. The launch tests run in a
+    /// repo where HEAD == base_ref (the worktree IS `main`), so `git diff
+    /// main..HEAD` is always empty regardless of commits made on `main`.  The
+    /// purpose of this test is to prove the filesystem fallback path is taken
+    /// for opencode, not to test commit surfacing (that is covered by the
+    /// short-loop test `opencode_short_loop_reaches_waiting_for_acceptance_with_diff`
+    /// which uses a proper git worktree on a task branch).
+    fn write_fake_opencode(dir: &Path) -> PathBuf {
+        let script_path = dir.join("fake_opencode");
+        // OpenCode's real output shape contains a "type":"message" wrapper;
+        // it deliberately LACKS "is_error" and "structured_output".
+        let opencode_json =
+            r#"{"type":"message","content":"done","model":"anthropic/claude-haiku-4-5"}"#;
+        let script = format!("#!/bin/sh\nprintf '%s' '{}'\nexit 0\n", opencode_json,);
+        fs::write(&script_path, script.as_bytes()).expect("write fake_opencode");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+        script_path
+    }
+
+    // ── 12. OpenCode launch → reconcile takes filesystem fallback, commit surfaced
+
+    #[test]
+    fn opencode_launch_reconciles_via_filesystem_fallback_not_structured_output() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root_dir = tmp.path().join("reeve");
+        let root = Root::new(&root_dir);
+
+        let wt_dir = tmp.path().join("wt");
+        fs::create_dir_all(&wt_dir).expect("wt");
+        init_git_repo(&wt_dir);
+
+        let log_dir = root_dir.join("wishes/W-0001/workflows/WF-0001");
+        fs::create_dir_all(&log_dir).expect("log dir");
+        let event_log = log_dir.join("events.jsonl");
+
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        let fake = write_fake_opencode(&bin_dir);
+
+        let mut input = LaunchInput {
+            command: AgentCommand::OpenCode(OpenCodeConfig {
+                program: fake.to_str().expect("path").to_owned(),
+                prompt: "implement the opencode thing".to_owned(),
+                model: Some("anthropic/claude-haiku-4-5".to_owned()),
+                worktree: wt_dir.clone(),
+            }),
+            wish_id: w1(),
+            workflow_id: wf1(),
+            task_id: None,
+            agent_profile: "developer".to_owned(),
+            event_log: event_log.clone(),
+            root: root.clone(),
+            base_ref: "main".to_owned(),
+            daily_ceiling_usd: None,
+            clock: None,
+            confine: None,
+        };
+
+        let output =
+            expect_completed(launch_run(&mut input, &mut NoWatchdog).expect("opencode launch"));
+
+        // ── result.json written (verbatim opencode stdout) ───────────────────
+        let result_json = root.run_result_json(&output.run_id);
+        assert!(result_json.exists(), "result.json must be written");
+        let raw = fs::read_to_string(&result_json).expect("read result.json");
+        // The file contains OpenCode's shape, not reeve's envelope.
+        assert!(
+            raw.contains("type"),
+            "result.json should contain opencode's json"
+        );
+        assert!(
+            !raw.contains("structured_output"),
+            "result.json must NOT contain reeve's structured_output field"
+        );
+
+        // ── run.yaml records "opencode" as the runtime ───────────────────────
+        let run_yaml_path = root.run_yaml(&output.run_id);
+        let record: RunRecord =
+            serde_yaml::from_str(&fs::read_to_string(&run_yaml_path).expect("read"))
+                .expect("parse run.yaml");
+        assert_eq!(
+            record.runtime, "opencode",
+            "run.yaml runtime must be opencode"
+        );
+        assert_eq!(record.exit_code, 0);
+
+        // ── argv contains opencode-specific flags ────────────────────────────
+        assert!(
+            record.argv.contains(&"run".to_owned()),
+            "run.yaml argv must include 'run' subcommand"
+        );
+        assert!(
+            record.argv.contains(&"--auto".to_owned()),
+            "run.yaml argv must include --auto"
+        );
+        assert!(
+            !record.argv.contains(&"--bare".to_owned()),
+            "run.yaml argv must NOT include --bare (Claude-only flag)"
+        );
+
+        // ── reconcile takes the FILESYSTEM FALLBACK, not the structured path ─
+        // This is the key assertion: OpenCode's JSON does not match reeve's
+        // schema, so reconcile falls back to git.
+        let ri = output.reconcile_input(&wt_dir, "main", &event_log, wf1());
+        let reconciled = reconcile_run(&ri).expect("reconcile");
+
+        // OpenCode's JSON has no "is_error" field → serde defaults it to true
+        // (fail-closed per principle 10) → FilesystemFallback::IsError.
+        // The important invariant is that it is NOT StructuredOutput.
+        assert!(
+            matches!(reconciled.source, ResultSource::FilesystemFallback { .. }),
+            "opencode runs must use FilesystemFallback, not StructuredOutput; got {:?}",
+            reconciled.source
+        );
+
+        // ── Run outcome is Success (exit 0 → Success on the filesystem path) ──
+        use crate::domain::RunOutcome;
+        assert_eq!(
+            reconciled.outcome,
+            RunOutcome::Success,
+            "exit 0 → Success even on the filesystem path"
+        );
+
+        // Note: commit surfacing is proven by the short-loop integration test
+        // `opencode_short_loop_reaches_waiting_for_acceptance_with_diff`, which
+        // uses a proper git worktree on a task branch (where `base..HEAD`
+        // includes the agent's commits). In a bare launch test the worktree IS
+        // `main`, so `main..HEAD` is always empty regardless of commits.
+    }
+
+    // ── 13. AgentCommand::OpenCode runtime_name and capabilities ─────────────
+
+    #[test]
+    fn agent_command_opencode_runtime_name_and_capabilities() {
+        let cmd = AgentCommand::OpenCode(OpenCodeConfig {
+            program: "opencode".to_owned(),
+            prompt: "x".to_owned(),
+            model: None,
+            worktree: PathBuf::from("/tmp/wt"),
+        });
+        assert_eq!(cmd.runtime_name(), "opencode");
+        assert!(!cmd.capabilities().structured_output);
+        assert!(cmd.capabilities().resume);
+    }
+
+    #[test]
+    fn agent_command_claude_runtime_name_and_capabilities() {
+        let cmd = AgentCommand::Claude(ClaudeCodeConfig {
+            program: "claude".to_owned(),
+            prompt: "x".to_owned(),
+            schema_path: None,
+            max_budget_usd: 2.0,
+            worktree: PathBuf::from("/tmp/wt"),
+            add_dirs: vec![],
+        });
+        assert_eq!(cmd.runtime_name(), "claude-code");
+        assert!(cmd.capabilities().structured_output);
     }
 }
