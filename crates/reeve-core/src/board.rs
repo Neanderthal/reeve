@@ -486,7 +486,15 @@ fn workflow_state_from_events(root: &Root, wish_id: &WishId, wf_id: &WorkflowId)
 ///
 /// The fail-safe default is `NeedsAttention { UnknownState }`.
 fn classify_wish(wish: &Wish, wf: &WorkflowState) -> (BoardColumn, Option<AttentionReason>) {
-    // 1. Wish-level waiting for user.
+    // 1. Terminal wish status wins over everything: once the human has completed
+    //    or cancelled the wish, earlier gate failures / waits are resolved by that
+    //    decision (e.g. accepting a result despite a failed verify gate). A
+    //    completed wish is Done, not NeedsAttention.
+    if matches!(wish.status, WishStatus::Completed | WishStatus::Cancelled) {
+        return (BoardColumn::Done, None);
+    }
+
+    // 2. Wish-level waiting for user.
     if wish.status == WishStatus::WaitingForUser {
         return (
             BoardColumn::NeedsAttention,
@@ -494,7 +502,7 @@ fn classify_wish(wish: &Wish, wf: &WorkflowState) -> (BoardColumn, Option<Attent
         );
     }
 
-    // 2. Unresolved gate failure in the event log.
+    // 3. Unresolved gate failure in the event log.
     if let Some((gate, reason)) = &wf.unresolved_gate_failure {
         return (
             BoardColumn::NeedsAttention,
@@ -505,7 +513,7 @@ fn classify_wish(wish: &Wish, wf: &WorkflowState) -> (BoardColumn, Option<Attent
         );
     }
 
-    // 3. Task waiting in the event log.
+    // 4. Task waiting in the event log.
     if let Some(reason) = &wf.unresolved_task_waiting {
         return (
             BoardColumn::NeedsAttention,
@@ -513,11 +521,6 @@ fn classify_wish(wish: &Wish, wf: &WorkflowState) -> (BoardColumn, Option<Attent
                 reason: reason.clone(),
             }),
         );
-    }
-
-    // 4. Terminal wish statuses → Done.
-    if matches!(wish.status, WishStatus::Completed | WishStatus::Cancelled) {
-        return (BoardColumn::Done, None);
     }
 
     // 5. Workflow execution `waiting` means blocked on the human (domain-model §4:
@@ -691,6 +694,42 @@ mod tests {
             }
             other => panic!("unexpected reason: {other:?}"),
         }
+    }
+
+    // ── Test: a completed wish wins over an earlier unresolved gate failure ───
+
+    #[test]
+    fn completed_wish_with_prior_gate_failure_is_done() {
+        let (_tmp, root) = make_root();
+        let id = create_wish(&root, default_params("accepted over failed gate")).unwrap();
+
+        // An earlier verify gate failed and was never resolved by a GatePassed…
+        make_workflow_dir(&root, &id, &wf1());
+        let log_path = root.workflow_events_jsonl(&id, &wf1());
+        append_event(
+            &log_path,
+            &Event::with_ts(
+                "2026-12-26T10:00:00Z",
+                EventKind::GateFailed {
+                    wish_id: id.clone(),
+                    workflow_id: wf1(),
+                    gate: "verify".to_owned(),
+                    reason: "tests failed".to_owned(),
+                },
+            ),
+        )
+        .unwrap();
+
+        // …but the human inspected the result and accepted it, completing the wish.
+        set_wish_status(&root, &id, WishStatus::Completed);
+
+        let board = classify_board(&root).unwrap();
+        assert_eq!(board.done.len(), 1, "completed wish must be Done");
+        assert!(
+            board.needs_attention.is_empty(),
+            "a completed wish must not linger in NeedsAttention"
+        );
+        assert_eq!(board.done[0].column, BoardColumn::Done);
     }
 
     // ── Test: GateFailed then GatePassed → resolved, no longer NeedsAttention ─
